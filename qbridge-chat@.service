@@ -1,0 +1,19 @@
+[Unit]
+Description=QBRIDGE isolated QQ chat
+
+[Service]
+User=qbotagent
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ExecStart=/usr/bin/python3 -B /opt/qbridge/qq/qq-chat.py
+RuntimeMaxSec=115
+MemoryLimit=600M
+CPUQuota=80%
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/qbotagent/.codex /var/lib/qbotagent/lock
+InaccessiblePaths=/etc/qbridge-qq
+NoNewPrivileges=yes

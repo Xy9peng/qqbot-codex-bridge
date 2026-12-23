@@ -1,0 +1,17 @@
+[Unit]
+Description=QBRIDGE Gmail delivery
+ConditionPathExists=/etc/qbridge/mail.env
+
+[Service]
+Type=oneshot
+User=qbotagent
+EnvironmentFile=/etc/qbridge/mail.env
+ExecStart=/usr/bin/python3 -B /opt/qbridge/notify.py
+MemoryLimit=96M
+TimeoutStartSec=90
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/qbotagent
+NoNewPrivileges=yes
+UMask=0077

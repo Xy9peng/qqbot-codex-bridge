@@ -1,0 +1,20 @@
+[Unit]
+Description=QBRIDGE scheduled read-only jobs
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=qbotagent
+WorkingDirectory=/var/lib/qbotagent
+ExecStart=/usr/bin/python3 -B /opt/qbridge/runner.py tick
+MemoryLimit=600M
+CPUQuota=80%
+TimeoutStartSec=31min
+TasksMax=100
+Nice=10
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/qbotagent
+NoNewPrivileges=yes
+UMask=0077

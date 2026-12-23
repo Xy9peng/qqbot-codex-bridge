@@ -1,0 +1,24 @@
+[Unit]
+Description=QBRIDGE Tencent QQBot
+After=network-online.target
+ConditionPathExists=/etc/qbridge-qq/config.json
+
+[Service]
+User=qbotagent
+WorkingDirectory=/var/lib/qbotagent
+ExecStart=/opt/qbridge/qq/bin/node --max-old-space-size=64 /opt/qbridge/qq/qq.mjs
+Restart=always
+RestartSec=30
+MemoryLimit=160M
+CPUQuota=40%
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/qbotagent
+BindReadOnlyPaths=/opt/qbridge/qq/empty:/var/lib/qbotagent/.codex
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

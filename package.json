@@ -1,0 +1,15 @@
+{
+  "name": "qqbot-codex-bridge",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node qq-access.test.mjs"
+  },
+  "dependencies": {
+    "@tencent-connect/qqbot-nodejs": "1.1.0",
+    "ws": "8.23.4"
+  }
+}

@@ -1,0 +1,9 @@
+[Socket]
+ListenStream=/run/qbridge-chat.sock
+SocketUser=qbotagent
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target
