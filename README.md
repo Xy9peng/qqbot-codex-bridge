@@ -1,5 +1,7 @@
 # 用 QQ 官方机器人连接 Codex
 
+许可证为 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。符合条款的独立用户可以修改、分发和商用。再分发时须保留版权及许可声明，并遵守第 2 条对 Anthropic 等主体的限制。
+
 在 Linux 服务器上运行一个 QQ 机器人。通过腾讯 QQ 开放平台的 AppID 和 AppSecret 接收消息，主人可在 QQ 里对话、安排任务和查结果。其他成员默认只使用基础指令。
 
 **适用场景**　已有 QQ 开放平台应用，想用 WebSocket 接入，或希望把访客模型与个人对话隔离。无需安装桌面 QQ。本文使用示例名 `Nori`。使用个人 QQ 客户端的方案见 [Linux QQ 版](https://github.com/Xy9peng/linux-qq-codex-bridge)。

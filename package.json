@@ -1,6 +1,7 @@
 {
   "name": "qqbot-codex-bridge",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "engines": {
     "node": ">=24"
