@@ -1,0 +1,21 @@
+[Unit]
+Description=Nori disposable screenshot browser
+
+[Service]
+DynamicUser=yes
+ExecStart=/usr/bin/node /opt/nori-api/nori_web.mjs
+StandardInput=socket
+StandardOutput=journal
+Environment=HOME=/tmp
+WorkingDirectory=/opt/nori-api
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+InaccessiblePaths=-/etc/nori-api -/etc/nori-api-bot -/var/lib/private -/var/lib/nori-api-model
+RuntimeMaxSec=23
+MemoryLimit=460M
+CPUQuota=105%
+TasksMax=144
+UMask=0077

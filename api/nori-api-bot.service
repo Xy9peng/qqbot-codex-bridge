@@ -1,0 +1,35 @@
+# 2026/12/28 11:14:08  Maintainers  独立腾讯网关，只读本机机器人配置，隔离其他服务数据。
+[Unit]
+Description=Nori official QQ gateway
+After=network-online.target nori-api-model.service
+Wants=network-online.target nori-api-model.service
+ConditionPathExists=/etc/nori-api-bot/config.json
+
+[Service]
+User=noribot
+Group=noribot
+SupplementaryGroups=nori-api-link
+WorkingDirectory=/var/lib/nori-api-bot
+ExecStart=/usr/bin/node --no-warnings --max-old-space-size=80 /opt/nori-api/nori-api-bot.mjs
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+StateDirectory=nori-api-bot
+StateDirectoryMode=0700
+InaccessiblePaths=-/etc/nori-api -/var/lib/nori-api-model -/var/lib/nori-api-access
+LimitCORE=0
+MemoryLimit=192M
+CPUQuota=50%
+TasksMax=48
+StandardError=null
+Restart=always
+RestartSec=20s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Nori public loadout screenshot socket
+
+[Socket]
+ListenStream=/run/nori-api-web.sock
+SocketGroup=nori-api-link
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

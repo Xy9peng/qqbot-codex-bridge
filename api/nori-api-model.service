@@ -1,0 +1,34 @@
+[Unit]
+Description=Nori API chat and media
+# 2026/12/28 11:00:06  Maintainers  模型独立启动，关闭个人 QQ 不影响 API。
+After=network.target
+
+[Service]
+User=noriapi
+Group=nori-api-link
+RuntimeDirectory=nori-api-model
+RuntimeDirectoryMode=0750
+StateDirectory=nori-api-model
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/nori-api-model
+Environment=NORI_BACKEND=openai NORI_PREFS=/var/lib/nori-api-model TIKTOKEN_CACHE_DIR=/var/lib/nori-api-model/cache
+EnvironmentFile=/etc/nori-api/openai.env
+ExecStart=/opt/nori-api/.venv/bin/python -B /opt/nori-api/nori_model.py
+Restart=always
+RestartSec=10s
+UMask=0077
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/var/lib/nori-api-access -/etc/nori-api -/etc/nori-api-bot -/var/lib/nori-api-bot
+CPUQuota=80%
+MemoryLimit=600M
+TasksMax=100
+RuntimeMaxSec=infinity
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
