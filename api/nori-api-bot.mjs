@@ -43,13 +43,13 @@ function sessionId(actor) {
 
 // 2026/12/30 11:52:40  Maintainers  区分文件报告与人格聊天，保留完整报告。
 /** 将 actor、op、text、真实提及 direct 和报告标记 report 发至本机，返回响应，不重试。 */
-async function request(actor, op, text, direct=false, report=false, picture='') {
+async function request(actor, op, text, direct=false, report=false, picture='', receipt=null) {
     const socket = createConnection('/run/nori-api-model/chat.sock');
     try {
-        socket.setTimeout(215000, () => socket.destroy(new Error('timeout')));
+        socket.setTimeout(receipt ? 6000 : 215000, () => socket.destroy(new Error('timeout')));
         socket.setEncoding('utf8');
         const room = actor.room ? sessionId({...actor,uid:''}) : '';
-        socket.write(JSON.stringify({session:sessionId(actor),room,level:actor.level,direct,report,picture,full:actor.level>0,op,text})+'\n');
+        socket.write(JSON.stringify({session:sessionId(actor),room,level:actor.level,direct,report,picture,full:actor.level>0,op,text,...receipt})+'\n');
         let data = '';
         for await (const chunk of socket) {
             data += chunk;
@@ -243,7 +243,8 @@ async function receive(msg) {
                 if (typeof page==='string' && page.length<=1200) await bot.sendText(target,page);
             }
         } else if (answer?.art) {
-            await deliverArt(bot,target,answer);
+            await deliverArt(bot,target,answer,(ticket,accepted)=>
+                request(actor,'art_receipt','',false,false,'',{ticket,accepted}));
         } else if (typeof answer?.paragraph==='string') {
             if (/^(?:iVBORw0KGgo|\/9j\/)[A-Za-z0-9+/=]{16,1500000}$/.test(answer.guide)) {
                 if (answer.guide.startsWith('/9j/')) await bot.sendText(target,answer.paragraph.split('\n')[0].slice(0,180));

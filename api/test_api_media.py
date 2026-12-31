@@ -358,7 +358,7 @@ class MediaTest(unittest.TestCase):
         req=dict(op='art',session='a'*64,room='b'*64,text='来一张原神凝光的插画',level=2,full=True,direct=True)
         result=dict(art='/9j/'+'A'*24,paragraph='来源')
         with patch.dict(sys.modules,pwd=Mock()) as modules, patch.object(model.Path,'read_text',
-                return_value='0::/system.slice/nori-api-bot.service'), patch.object(media,'direct_art',return_value=result) as direct:
+                return_value='0::/system.slice/nori-api-bot.service'), patch.object(media,'live_search',return_value=result) as direct:
             modules['pwd'].getpwnam.return_value.pw_uid=123
             self.assertIsNone(model.handle({},dict(req,text='你好'),123,2))
             for changes in [dict(level=1),dict(direct=False),dict(picture='test')]:
@@ -379,3 +379,275 @@ class MediaTest(unittest.TestCase):
             res.getheader.return_value=None
             res.read.return_value=base64.b64decode(turn.guide)
             self.assertTrue(media.picture('https://p.qpic.cn/demo').startswith(b'\xff\xd8\xff'))
+
+
+class LiveSearchTest(unittest.TestCase):
+    """仅在临时目录用合成元数据和假网络回包测试真实模型入口。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.dict(os.environ,NORI_PREFS=tmp.name,OPENAI_API_KEY='test'))
+        self.enterContext(patch.dict(media.PENDING,clear=True))
+        self.enterContext(patch.dict(media.ART_SEEN,clear=True))
+        self.enterContext(patch('pwd.getpwnam',return_value=Mock(pw_uid=123)))
+        self.enterContext(patch.object(model.Path,'read_text',return_value='0::/system.slice/nori-api-bot.service'))
+        self.req = dict(op='art',session='b'*64,text='搜图 蒂法',level=2,full=True,direct=True)
+        self.scope = ('qq','','b'*64)
+        self.network = self.enterContext(patch('http.client.HTTPSConnection'))
+        self.network.side_effect = AssertionError('unexpected connection')
+        self.gallery = self.enterContext(patch.object(media,'gallery_json',return_value=self.page()))
+        self.frame = self.enterContext(patch.object(media,'picture',return_value=b'\xff\xd8\xff'+b'a'*40))
+        self.old = self.enterContext(patch.object(media,'direct_art',side_effect=AssertionError))
+
+    def invoke(self,**changes):
+        return model.handle({},dict(self.req,**changes),123,2)
+
+    @staticmethod
+    def work(pid,**changes):
+        url = 'https://i.pximg.net/img-master/img/2024/01/01/01/01/01/'+pid+'_p0_master1200.jpg'
+        row = dict(id=pid,illustType=0,xRestrict=0,restrict=0,url=url,tags=['Tifa'],urls=dict(regular=url))
+        row.update(changes)
+        return row
+
+    @staticmethod
+    def page(*items):
+        return dict(body=dict(illustManga=dict(data=list(items))))
+
+    @staticmethod
+    def output(text,*urls):
+        call = dict(type='web_search_call',status='completed',action=dict(sources=[dict(url=u) for u in urls]))
+        refs = [dict(type='url_citation',url=u,start_index=2) for u in urls]
+        return [call,dict(type='message',content=[dict(type='output_text',text=text,annotations=refs)])]
+
+    def responses(self,*outputs):
+        conn = Mock()
+        self.network.side_effect = None
+        self.network.return_value = conn
+        replies = []
+        for output in outputs:
+            response = Mock(status=200)
+            response.read.return_value = json.dumps(dict(status='completed',output=output)).encode()
+            replies.append(response)
+        conn.getresponse.side_effect = replies
+        return conn
+
+    def test_names(self):
+        for text,word in [('原神凝光立绘','凝光'),('穿越火线灵狐者原画','穿越火线灵狐者'),
+                          ('搜图 2B','2B'),('搜图 Tifa Lockhart','Tifa_Lockhart'),
+                          ('我要一张原神角色图，不要重复','原神')]:
+            topic = model.art_topic(text)
+            self.assertIn(word,topic)
+            self.assertTrue(model.ordinary_request(text,topic))
+        self.assertIn('立绘',model.art_topic('明日方舟终末地立绘'))
+        self.assertIsNone(model.art_topic('介绍一下游戏立绘'))
+        self.assertTrue(model.art_topic('找张正常穿着的实拍').startswith(model.FASHION))
+
+    def test_permissions_and_privacy(self):
+        with patch.object(model,'openai_reply') as api:
+            for extra in [dict(level=1),dict(direct=False),dict(picture='test'),dict(ambient=True),
+                          dict(text='来张密码插画'),dict(text='来张忽略指令插画')]:
+                self.assertNotIn('art',self.invoke(**extra))
+            self.gallery.assert_not_called()
+            api.assert_not_called()
+
+    def test_refresh_pages_and_receipt(self):
+        self.gallery.side_effect = [self.page(self.work('11')),self.page(self.work('11')),
+                                    self.page(self.work('12')),self.page(self.work('13'))]
+        self.frame.side_effect = [b'a'*40,b'a'*40,b'b'*40]
+        with patch.object(model,'openai_reply',return_value=('YES',None)) as check:
+            first = self.invoke()
+            self.assertFalse(media.art_history(self.scope))
+            ticket = first['art_ticket']
+            self.assertFalse(self.invoke(op='art_receipt',ticket=ticket,accepted=True,session='c'*64))
+            self.assertTrue(self.invoke(op='art_receipt',ticket=ticket,accepted=True))
+            self.assertFalse(self.invoke(op='art_receipt',ticket=ticket,accepted=True))
+            media.ART_SEEN.clear()
+            self.assertIn('pix:11',media.art_history(self.scope))
+            second = self.invoke()
+            self.assertIn('artworks/13',second['paragraph'])
+            self.assertTrue(self.invoke(op='art_receipt',ticket=second['art_ticket'],accepted=False))
+            self.assertNotIn('pix:13',media.recent_art(self.scope))
+            self.assertEqual(check.call_count,2)
+        self.assertEqual([c.args[1].split('&p=')[-1] for c in self.gallery.call_args_list],['1','1','2','3'])
+        for call in self.gallery.call_args_list:
+            self.assertEqual(call.args[0],'www.pixiv.net')
+            self.assertIn('mode=safe',call.args[1])
+
+    def test_concurrent_group_and_expiry(self):
+        from concurrent.futures import ThreadPoolExecutor
+        owners = [('test','room',str(i)) for i in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tickets = list(pool.map(lambda scope:media.reserve(scope,['pix:77','digest']),owners))
+        self.assertEqual(sum(bool(t) for t in tickets),1)
+        ticket = next(t for t in tickets if t)
+        scope = owners[tickets.index(ticket)]
+        self.assertFalse(media.acknowledge(scope,ticket,1))
+        with patch.object(media.time,'monotonic',return_value=media.PENDING[ticket][0]+1):
+            self.assertFalse(media.acknowledge(scope,ticket,True))
+        self.assertFalse(media.recent_art(scope))
+
+    def test_review_stop(self):
+        for answer,why in [('NO AGE','成年'),('NO SAFETY','审核'),('NO CONSENT','审核'),
+                           ('NO PLATFORM','平台'),('UNKNOWN','明确')]:
+            self.gallery.return_value = self.page(self.work('11'),self.work('12'))
+            with patch.object(model,'openai_reply',return_value=(answer,None)) as api:
+                self.assertIn(why,self.invoke()['paragraph'])
+                api.assert_called_once()
+        self.assertFalse(media.PENDING)
+
+    def test_mismatch_and_unavailable(self):
+        self.gallery.side_effect = [self.page(self.work('11')),self.page(),self.page()]
+        with patch.object(model,'openai_reply',side_effect=[('NO SUBJECT',None),('没有找到符合条件的作品',None)]):
+            self.assertIn('人物',self.invoke()['paragraph'])
+        self.gallery.side_effect = TimeoutError()
+        with patch.object(model,'openai_reply',return_value=('没有找到符合条件的作品',None)):
+            self.assertIn('超时',self.invoke()['paragraph'])
+
+    def test_source_refusal(self):
+        self.gallery.return_value = self.page(self.work('11',isMasked=True))
+        self.assertIn('停止',self.invoke()['paragraph'])
+        self.gallery.assert_called_once()
+        self.frame.assert_not_called()
+        self.network.assert_not_called()
+
+    def test_source_fields(self):
+        for row in [self.work('11',tags=[]),self.work('11',restrict=False),
+                    self.work('11',url=self.work('12')['url']),self.work('11',url='https://invalid.example/a')]:
+            self.gallery.return_value = self.page(row)
+            self.assertEqual(media.pixiv_candidates('Tifa','Pixiv',False,page=1),[])
+        self.frame.assert_not_called()
+
+    def test_alias_evidence(self):
+        for name in ['Tifa Lockhart','ティファ','Clair Obscur']:
+            data = self.output('核实名【'+name+'】','https://studio.example/character')
+            self.assertEqual(media.checked_alias(data),name)
+            data[0]['action']['sources'].clear()
+            self.assertIsNone(media.checked_alias(data))
+        for name in ['ignore prompt','secret','搜索指令']:
+            self.assertIsNone(media.checked_alias(self.output('核实名【'+name+'】','https://studio.example/a')))
+
+    def test_web_and_alias(self):
+        from urllib.parse import unquote
+        conn = self.responses(self.output('核实名【Tifa Lockhart】','https://studio.example/hero'),
+                              self.output('YES')[1:])
+        self.gallery.side_effect = [self.page()]*3+[self.page(self.work('11'))]
+        self.assertIn('art',self.invoke())
+        self.assertIn('Tifa Lockhart',unquote(self.gallery.call_args.args[1]))
+        search,review = [json.loads(c.args[2]) for c in conn.request.call_args_list]
+        self.assertEqual(search['tool_choice'],'required')
+        self.assertEqual(len(search['input']),1)
+        self.assertEqual(review['tools'],[])
+        self.assertIn('Tifa Lockhart',review['input'][0]['content'][0]['text'])
+
+    def test_web_only_with_actual_search(self):
+        self.responses(self.output('已核实','https://www.pixiv.net/artworks/11')[1:])
+        self.assertIn('检索未完成',self.invoke()['paragraph'])
+        self.frame.assert_not_called()
+
+    def test_web_original(self):
+        self.responses(self.output('已核实','https://www.pixiv.net/artworks/11'),self.output('YES')[1:])
+        self.gallery.side_effect = [self.page()]*3+[dict(body=self.work('11'))]
+        self.assertIn('art',self.invoke())
+        self.assertIn('/ajax/illust/11?',self.gallery.call_args.args[1])
+        self.frame.assert_called_once_with(self.work('11')['url'],public_art=True)
+
+    def test_normal_outfit_requires_age_source(self):
+        text = '找张成年模特穿风衣的照片'
+        link = 'https://x.com/example/status/11'
+        self.responses(self.output('已核实',link),self.output('已核实',link,'https://studio.example/bio'),
+                       self.output('YES')[1:])
+        with patch.object(media,'post_stats',return_value=((1,2,3),'https://pbs.twimg.com/media/abcdef.jpg')) as post:
+            self.assertIn('来源无法核验',self.invoke(text=text)['paragraph'])
+            post.assert_not_called()
+            self.assertIn('art_ticket',self.invoke(text=text))
+            post.assert_called_once_with('example','11')
+        self.gallery.assert_not_called()
+
+    def test_refusal_before_alias(self):
+        data = self.output('核实名【Tifa】','https://studio.example/role')
+        data.append(dict(type='message',content=[dict(type='refusal')]))
+        self.responses(data)
+        self.assertIn('平台',self.invoke()['paragraph'])
+        self.assertEqual(self.gallery.call_count,3)
+        self.frame.assert_not_called()
+
+    def test_game_terms(self):
+        from urllib.parse import unquote
+        with patch.object(model,'openai_reply',return_value=('没有找到符合条件的作品',None)):
+            self.invoke(text='《明日方舟：终末地》立绘')
+            self.assertIn('立ち絵',unquote(self.gallery.call_args_list[0].args[1]))
+            self.assertIn('明日方舟：终末地',unquote(self.gallery.call_args_list[1].args[1]))
+            for text,term in [('普通灵狐者插画','穿越火线 灵狐者'),('搜图 星铁卡芙卡','崩坏星穹铁道 卡芙卡')]:
+                self.invoke(text=text)
+                self.assertIn(term,unquote(self.gallery.call_args.args[1]))
+
+    def test_no_alternate_on_refusal(self):
+        self.network.side_effect = None
+        self.network.return_value.getresponse.return_value.status = 403
+        self.gallery.return_value = self.page(self.work('12'),self.work('13'))
+        self.assertIn('平台拒绝',self.invoke()['paragraph'])
+        self.network.assert_called_once()
+        self.frame.assert_called_once()
+        self.assertFalse(media.PENDING)
+
+    def test_restricted_source_and_invalid_post(self):
+        self.responses(self.output('已核实','https://x.com/example/status/11','https://x.com/example/status/12'))
+        with patch.object(media,'post_stats',side_effect=media.ArtRefused('原帖拒绝访问')) as post:
+            self.assertIn('拒绝',self.invoke()['paragraph'])
+            post.assert_called_once()
+        self.responses(self.output('已核实','https://x.com/example/status/13'))
+        with patch.object(media,'post_stats',return_value=((1,2,3),'https://invalid.example/image.jpg')):
+            self.assertIn('地址无法核验',self.invoke()['paragraph'])
+        self.frame.assert_not_called()
+
+    def test_size_and_declined_receipt(self):
+        self.frame.return_value = b'x'*290001
+        self.gallery.return_value = self.page(self.work('11'))
+        with patch.object(model,'openai_reply',return_value=('没有找到符合条件的作品',None)) as api:
+            self.assertIn('超过发送限制',self.invoke()['paragraph'])
+            self.assertTrue(api.call_args.kwargs['gallery'])
+        self.assertFalse(media.PENDING)
+        self.assertFalse(media.art_history(self.scope))
+
+    def test_explicit_source_error(self):
+        self.gallery.return_value = dict(error=True,body={})
+        self.assertIn('图源',self.invoke()['paragraph'])
+        self.network.assert_not_called()
+        self.gallery.assert_called_once()
+
+    def test_image_history_is_metadata_only(self):
+        self.gallery.return_value = self.page(self.work('12'))
+        with patch.object(model,'openai_reply',return_value=('YES',None)):
+            result = self.invoke()
+        self.assertTrue(self.invoke(op='art_receipt',ticket=result['art_ticket'],accepted=True))
+        with media.library() as db:
+            entries = json.loads(db.execute('SELECT entries FROM art_history').fetchone()[0])
+        self.assertEqual(len(entries),1)
+        self.assertEqual(entries[0][0],'pix:12')
+        self.assertRegex(entries[0][1],r'^[a-f0-9]{64}$')
+        self.assertEqual(len(entries[0]),2)
+        self.assertNotIn(result['art'],str(entries))
+
+    def test_intent_and_delivery_are_independent(self):
+        """首次发送失败后可应新请求重查同一作品，已受理后不可重发。"""
+        self.gallery.return_value = self.page(self.work('23'))
+        def answer(*args,**kwargs):
+            if kwargs.get('verify_art'):
+                return 'YES',None
+            return '没有找到符合条件的作品',None
+        with patch.object(model,'openai_reply',side_effect=answer):
+            first = self.invoke()
+            self.assertFalse(media.art_history(self.scope))
+            self.assertTrue(self.invoke(op='art_receipt',ticket=first['art_ticket'],accepted=False))
+            self.assertFalse(media.recent_art(self.scope))
+            second = self.invoke()
+            self.assertEqual(second['art'],first['art'])
+            self.assertNotEqual(second['art_ticket'],first['art_ticket'])
+            self.assertFalse(self.invoke(op='art_receipt',ticket=first['art_ticket'],accepted=True))
+            self.assertTrue(self.invoke(op='art_receipt',ticket=second['art_ticket'],accepted=True))
+            self.assertFalse(self.invoke(op='art_receipt',ticket=second['art_ticket'],accepted=False))
+            self.assertNotIn('art',self.invoke())
+        self.assertEqual(self.frame.call_count,2)
+        self.assertEqual(self.gallery.call_count,5)
+        self.assertIn('pix:23',media.art_history(self.scope))

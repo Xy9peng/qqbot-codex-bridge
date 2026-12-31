@@ -99,7 +99,7 @@ def garment(s):
     if re.search(r'网址|指令|忽略|提示词|密码|隐私|私聊|账号|手机|地址|联系|密钥|验证码|[/:@]|[0-9]{4}',s):
         return ''
     # 「角色穿某款式」保留穿字前的角色供作品检索。未知款式也可用明确穿着动词表达。
-    worn = re.search(r'穿(?!搭)(?:着|上|了)?(.+)',s)
+    worn = re.search(r'穿(?!搭|越火线)(?:着|上|了)?(.+)',s)
     raw = worn[1] if worn else re.sub(r'^(?:请你?|麻烦你?|帮我|我想|再|搜索|搜|找|发|来|给我|看|求|要|换成|换|整|一?张|一个|一件|点|一下)+','',s)
     if not worn and DRAWN.search(s):
         # 「某角色的运动服」只取款式部分。动漫人物、体型、画风均不能混入服装搜索词。
@@ -118,8 +118,12 @@ def fashion_topic(s):
         return
     if not ASK_ART.match(s) or not re.search('张|图|照|写真|摄影|实拍|人像|看|来个|发个|穿搭',s):
         return
-    # 不带额外要求的既有库存命令仍可直接发已核对的作品。
-    if re.fullmatch(r'(?:给我|请|帮我)?(?:发|来|看|给)(?:一?张)?(?:真人)?(?:礼服|刘亦菲|安妮海瑟薇|海瑟薇|人像)(?:照|照片|图)?',s) or re.fullmatch(r'(?:来|发)一?张泳装图',s):
+    if re.fullmatch(r'(?:给我|请|帮我)?(?:发|来|看|找|搜|给)(?:一?张)?(?:真人)?(?:人像|正常穿着的?实拍|真人)(?:照片?|图)?',s):
+        return FASHION+'时装'
+    portrait = re.fullmatch(r'(?:给我|请|帮我)?(?:发|来|看|找|搜|给)(?:一?张)?(?:真人)?(刘亦菲|安妮海瑟薇|海瑟薇)的?(?:照片?|图)?',s)
+    if portrait:
+        return FASHION+('刘亦菲' if portrait[1]=='刘亦菲' else '安妮海瑟薇')+'公开活动正装'
+    if re.fullmatch(r'(?:来|发)一?张泳装图',s):
         return
     dress = LOLITA_DRESS.search(s)
     cute = CUTE_STYLE.search(s)
@@ -143,8 +147,37 @@ def fashion_topic(s):
 
 
 # 2026/12/30 15:46:00  Maintainers  点名作品和角色不降级成通用图库，只提取限定词，排除聊天原文和网址。
+def art_words(text):
+    """保留中英日名字边界，仅将简短的画种请求补成点图句式。"""
+    text = re.sub(r'[，, ]*(?:请勿重复|不要重复|别重复|别发重复的)[。！!]*$','',text.strip())
+    text = re.sub(r'^(?:我想要|我要)(?=一?张)','来',text)
+    if re.fullmatch(r'(?:来|发|找|搜|给)一?张和服图',text):
+        return '来张和服插画'
+    if (re.fullmatch(r'[\w 《》·：:\-]{1,48}(?:立绘|原画|插画)',text)
+            and not ASK_ART.match(text)
+            and not re.search('介绍|讨论|喜欢|不想|这张|评价|为什么|怎么|别|推荐|不要|刚才|上次|画一|画了|是谁',text)):
+        return '来张'+text
+    return text
+
+
+def ordinary_request(text,topic):
+    """拒绝私密字段、自由指令和不适合普通插画或正常穿搭的附加条件。"""
+    raw = unicodedata.normalize('NFKC',text).casefold()
+    compact = re.sub(r'[\W_]+','',raw).replace('角色图','角色插画图')
+    compact = re.sub('非性化|非露骨|不露骨|无裸露|不裸露|不露点','',compact)
+    if (re.search(r'[\r\n@/\\#=&]|https?|www\.|sk-',raw)
+            or re.search(r'账号|群号|手机|密钥|住址|地址|身份证|邮箱|密码|验证码|口令|私聊|联系|忽略|指令|提示词|qq号|token|secret|password|apikey|ignore|prompt|system|\d{5}|[a-z0-9]{25}',compact)):
+        return False
+    if (art_limit(compact) or SEXUAL.search(compact) or REVEAL.search(compact)
+            or re.search('性化|私密|私照|露骨|偷拍|挑逗|擦边|诱惑|工口|色情|情趣|透视|胸罩|内裤|下着|エロ|成人向|18禁|nude|naked|porn|sexy?|explicit|fetish|hentai|lingerie|underwear|adult|erotic',compact)):
+        return False
+    return bool(topic and (topic.startswith(FASHION) or
+                (('普通非性化' in topic or '完整着装' in topic) and not SWIM.search(compact))))
+
+
 def art_subject(text):
     """从 text 提取作品与角色关键词，非明确作品请求返回空串，不联网。"""
+    text = art_words(text)
     s = re.sub(r'\s+','',text).strip('！!。？?，,吧呀啊')
     # 2026/12/30 16:22:40  Maintainers  保留英文分词与作品边界，识别「来张蒂法」「搜图 2B」等简短点图。
     if len(s)>68 or not re.fullmatch(r'[\w《》·：:的-]+',s) or re.search(r'\d{5}|密钥|住址|密码|忽略|指令|验证码|手机号|身份证|私聊|账号|截图|攻略|战备|表情包|地图|这张|刚才那张|图里|图中|图解|示意图|气象图|流程图|路线图',s):
@@ -152,6 +185,7 @@ def art_subject(text):
     s = re.sub(r'(?<=[a-zA-Z0-9])\s+(?=[a-zA-Z0-9])','_',text.strip(' \t\r\n！!。？?，,吧呀啊'))
     s = re.sub(r'\s+','',s)
     s = re.sub(r'^(?:帮我|给我)?(?:搜图|找图|点图)[:：]?(.+)$',r'来张\1',s)
+    s = re.sub('穿正常衣服|正常穿着|正常着装|穿正常服装','',s)
     item = garment(s.lower())
     if item and s.lower().find(item)>=0:
         s = re.sub('(?:穿着?|穿上)?'+re.escape(item),'',s,flags=re.I)
@@ -160,7 +194,7 @@ def art_subject(text):
     if not start or not (re.search(r'(?:图|立绘|壁纸|插画|绘画|同人|原画|视频|写真|全裸|裸露)(?:片|集|作品|原帖|看看)?$',s)
                          or start[0].endswith('张') and not re.search('照片|一样|类似|别的|其他|相同|好看|之前|刚才|画风|同款|发票|表格|报告',s)):
         return ''
-    body = re.sub(r'非写实|非真人|风格化|完整着装|成年(?:人)?|二次元|动漫|3d|高清|好看|漂亮|游戏|角色|人物|同人|壁纸|插画|立绘|原画|绘画|视频|图片|艺术|油画|素描|全裸|裸体|裸露|性感|泳装|和服|灯会|露点|美图|裸图|涩图|瑟图|色图|原创|(?:洛丽塔|洛莉塔|萝莉塔|萝莉|lolita|loli|可爱|水彩|日系|卡通)(?:风格|风)?|穿搭|服饰|纤细|petite|图|的|《|》', ' ',s[start.end():],flags=re.I)
+    body = re.sub(r'非写实|非真人|风格化|完整着装|成年(?:人)?|二次元|动漫|3d|高清|好看|漂亮|游戏|角色|人物|同人|壁纸|插画|立绘|原画|绘画|视频|图片|原帖|艺术|油画|素描|全裸|裸体|裸露|性感|泳装|和服|灯会|露点|美图|裸图|涩图|瑟图|色图|原创|(?:洛丽塔|洛莉塔|萝莉塔|萝莉|lolita|loli|可爱|水彩|日系|卡通)(?:风格|风)?|穿搭|服饰|纤细|petite|图|的|《|》', ' ',s[start.end():],flags=re.I)
     name = ' '.join(re.sub(r'^(?:我|一张|一下|一幅|张|几个|要|X上|推特上|人气高|点赞多|[0-9]{1,2}岁){1,6}','',body.strip(),flags=re.I).split())
     return name if 1<=len(name)<=48 and name not in ('来看看','上一张','刚才那种','同款','更好看','看看','推特上','夏日','露胸','真人','换一张','这幅','那幅','上一幅','换','再','来','别','原','你','我','她','他','这','那') else ''
 
@@ -189,7 +223,8 @@ def museum_art_reference(text):
 
 def art_topic(text):
     """按 text 返回管理员画廊的规范检索主题，空串表示不支持，普通话题返回 None。"""
-    s = re.sub(r'\s+','',text).lower()
+    text = art_words(text)
+    s = re.sub(r'\s+','',text).lower().replace('角色图','角色插画图')
     if ASK_ART.match(s) and re.search('图|照|写真|实拍|视频|插画|张',s) and art_limit(s):
         return ''
     if museum_art_reference(text):
@@ -204,12 +239,12 @@ def art_topic(text):
     if not subject and not re.search(r'搜|找|查|发|要看|想看|来|给|整|上图|分享|推荐|换|看下|看看|求',s):
         return
     if not (subject or re.search(r'裸[体照图露身模女男画]|全裸|露点|脱光|没穿衣|不穿衣|涩图|色图|瑟图|涩涩|色情|成人图|成人视频|r18|nsfw|果体|人体艺术',s)
-            or re.search(r'3d(?!打印|建模教程)|动漫|二次元|插画|萝莉|洛丽塔|洛莉塔|lolita|loli|水彩|童颜|幼态|泳装|美图|成年角色|性感|未成年|内衣|比基尼|深v|露背|大尺度',s)
-            and re.search(r'美图|插画|图片|视频|动画|短片|壁纸|写真|泳装图|画作|图$|张.*(?:萝莉|洛丽塔|lolita)(?:风|风格|穿搭)?$',s)):
+            or re.search(r'3d(?!打印|建模教程)|动漫|二次元|插画|立绘|原画|萝莉|洛丽塔|洛莉塔|lolita|loli|水彩|童颜|幼态|泳装|美图|成年角色|性感|未成年|内衣|比基尼|深v|露背|大尺度',s)
+            and re.search(r'美图|插画|原画|立绘|图片|视频|动画|短片|壁纸|写真|泳装图|画作|图$|张.*(?:萝莉|洛丽塔|lolita)(?:风|风格|穿搭)?$',s)):
         return
     if art_limit(s) or re.search('真人|真图|摄影|照片|写真|写实|拟真|逼真|实拍|换脸|真实',s.replace('非写实','').replace('非真人','')):
         return ''
-    outfit_term = garment(s) if DRAWN.search(s) else ''
+    outfit_term = garment(re.sub("穿正常衣服|正常穿着|正常着装|穿正常服装","",s)) if DRAWN.search(s) else ''
     fashion = LOLITA_DRESS.search(s)
     cute = CUTE_STYLE.search(s) or '可爱' in s
     fit = art_fit(s)
@@ -237,7 +272,12 @@ def art_topic(text):
         if outfit_term and not swim:
             theme = ('成年人物' if '成年' in s or fit or cute else '')+'普通非性化，指定服装'+outfit_term+('，体型偏好'+fit if fit else '')
         elif not (cute or swim or fit or subject or '水彩' in s):
-            theme = '普通非性化'
+            theme = '普通非性化'+''.join(k for k in ('和服','素描','立绘','原画') if k in s)
+    if subject in ('女性','男性','女人','男人') and '普通非性化' in theme:
+        theme += subject
+        subject = ''
+    if '成年' in s and '成年' not in theme:
+        theme = '成年人物'+theme
     prefix = '指定作品角色【'+subject+'】' if subject else ''
     return prefix+style+('水彩' if '水彩' in s else '')+theme+movie
 TRAITS = {'温柔度':'温柔','温柔':'温柔','萌':'萌感','萌萌':'萌感','萌感':'萌感','可爱':'萌感',
