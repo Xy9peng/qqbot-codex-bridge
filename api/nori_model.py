@@ -8,6 +8,8 @@ import os
 import re
 import socket
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import time
@@ -21,6 +23,10 @@ from contextlib import closing
 
 ADDRESS = '/run/nori-api-model/chat.sock'
 HISTORY_TOKENS = 5 * 1024
+# 2026/12/31 14:16:04  Maintainers  仅锁定会话表、设置和账本，不在请求网络时占用这些锁。
+STATE_LOCK = threading.Lock()
+FILES_LOCK = threading.Lock()
+IN_FLIGHT = set()
 # 2026/12/30 11:52:40  Maintainers  QQ 人格仅从项目同目录读取，不从聊天接收文件路径或配置。
 QQ_PERSONA = Path(__file__).with_name('NORI-PERSONA.md').read_text(encoding='utf-8').strip()
 PERSONA = ('你是 QQ 中的聊天助手 Nori。回复只含适合公开的简洁纯文本，'
@@ -135,9 +141,13 @@ def setting(request, scope):
     except (OSError,ValueError,RuntimeError,KeyError):
         return '模型或强度验证未通过，仍使用'+describe(old)+'。'
     path = Path(os.environ['NORI_PREFS']) / (scope+'.json')
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps([name,effort]))
-    temp.replace(path)
+    # 在网络验证完成后才持锁。验证本身会记账，不可在持锁时调用。
+    with FILES_LOCK:
+        if read_choice(scope)!=old:
+            return '验证期间模型设置已被其他管理员修改，请重新确认。'
+        temp = path.with_suffix('.tmp')
+        temp.write_text(json.dumps([name,effort]))
+        temp.replace(path)
     return '已切换为'+describe((name,effort))+'，下一条消息生效。'
 
 
@@ -370,7 +380,7 @@ def openai_reply(question, history, context, full, choice=DEFAULT, name=None, tu
         payload['instructions'] += ('服装、人物、画风要逐项匹配。排除非自愿私密影像、偷拍和露骨色情。'
             '有匹配但无法核实出处或成年依据时只答来源待核实，明确因内容安全排除全部候选时只答内容审核未通过。')
     start = time.monotonic()
-    timeout = 10 if image and turn is None else 58 if gallery else 125 if writing else 80
+    timeout = 10 if image and turn is None else 58 if gallery else 180 if writing else 80
     if port:
         conn = http.client.HTTPSConnection('127.0.0.1', int(port), timeout=timeout)
         conn.set_tunnel(host, 443)
@@ -387,7 +397,8 @@ def openai_reply(question, history, context, full, choice=DEFAULT, name=None, tu
             if response.status==429:
                 try:
                     if json.loads(response.read(16384))['error']['code']=='credit_balance_exhausted':
-                        meter.record(choice[0],None)
+                        with FILES_LOCK:
+                            meter.record(choice[0],None)
                 except (OSError,ValueError,TypeError,KeyError):
                     pass
             raise RuntimeError()
@@ -396,7 +407,8 @@ def openai_reply(question, history, context, full, choice=DEFAULT, name=None, tu
         conn.close()
     # 2026/12/28 12:51:46  Maintainers  包含模型切换验证和中途截断的计费用量，记账失败不重发。
     try:
-        meter.record(choice[0],result)
+        with FILES_LOCK:
+            meter.record(choice[0],result)
     except (OSError,ValueError,KeyError,TypeError):
         print('chat: usage unavailable',flush=True)
     partial = (personal and result.get('status')=='incomplete'
@@ -586,7 +598,8 @@ def handle(state, request, uid, pid):
     if source=='group':
         choice_scope = personal_scope
     if action=='quota':
-        return meter.reply(request,not room)
+        with FILES_LOCK:
+            return meter.reply(request,not room)
     if action=='setting' and choice_scope:
         return setting(request,choice_scope)
     # 2026/12/30 14:56:00  Maintainers  只在本次前端核验的明确指令下检索，独立于群聊记忆和表情库。
@@ -655,11 +668,12 @@ def handle(state, request, uid, pid):
     # 文件报告和本机调用保持原提示，报告不继承群聊人设或短句历史。
     report = source=='qq' and request.get('report') is True
     key = (source, room, scope) if source=='group' else ('report' if report else source, scope)
-    if key not in state and len(state) >= 32:
-        # 只淘汰独立会话，不触碰旧的整数槽位。
-        state.pop(next(entry for entry in state if isinstance(entry, tuple)))
-    session = state.pop(key, {})
-    state[key] = session
+    with STATE_LOCK:
+        if key not in state and len(state) >= 32:
+            # 排除仍有生成任务的会话，避免较慢的任务完成时丢失上下文。
+            state.pop(next(entry for entry in state if isinstance(entry,tuple) and entry[-1] not in IN_FLIGHT))
+        session = state.pop(key,{})
+        state[key] = session
     name = None if source=='local' or report else request.get('name','Nori')
     opts = dict(slot=0, full=request['full'], question=request['text'],choice_scope=choice_scope,name=name,
                 picture=request.get('picture'))
@@ -713,42 +727,77 @@ def local_request(action):
         print(result)
 
 
-def serve():
-    """只在当前授权服务的套接字上串行处理文本请求，结束时销毁内存索引，无网络监听。"""
-    state = {}
-    with socket.socket(socket.AF_UNIX) as server:
-        server.bind(ADDRESS)
-        os.chmod(ADDRESS, 0o660)
-        server.listen(2)
-        server.settimeout(30)
-        while True:
-            # 空闲也释放过期图。旧桌面客户端使用整数槽位，没有会话字典。
-            now = time.monotonic()
-            for session in state.values():
-                if isinstance(session,dict) and ('photos',0) in session:
-                    session[('photos',0)] = [f for f in session[('photos',0)] if f[0]>now]
+def serve_request(state,conn,slots):
+    """按套接字 conn 核对调用者后处理独立会话 state，写回一次结果，最后释放 slots 名额。"""
+    try:
+        with conn:
+            conn.settimeout(5)
+            owned = None
             try:
-                conn, _ = server.accept()
+                pid,uid,_ = struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                with conn.makefile('rb') as incoming:
+                    data = json.loads(incoming.readline(524288))
+                # 入口对同一会话按序投递。重连、超时或其他入口重复提交时不并发改写同一份历史。
+                scope = data.get('session') or data.get('slot')
+                if isinstance(scope,(str,int)):
+                    with STATE_LOCK:
+                        if scope in IN_FLIGHT:
+                            raise BlockingIOError()
+                        IN_FLIGHT.add(scope)
+                        owned = scope
+                answer = handle(state,data,uid,pid)
+            except PermissionError:
+                return
+            except BlockingIOError:
+                answer = '上一条请求还在处理中，请稍后再试。'
+            except Exception as error:
+                print('chat: failed',type(error).__name__,flush=True)
+                answer = '聊天暂时不可用，请稍后再试。'
+            finally:
+                if owned is not None:
+                    with STATE_LOCK:
+                        IN_FLIGHT.discard(owned)
+            conn.sendall(json.dumps(answer,ensure_ascii=False).encode()+b'\n')
+    except OSError:
+        print('chat: client disconnected',flush=True)
+    finally:
+        slots.release()
+
+
+def serve():
+    """接收本地 Unix 请求，最多四个工作线程，空闲时回收过期图片，不开网络监听。"""
+    state = {}
+    slots = threading.BoundedSemaphore(4)
+    with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(max_workers=4) as workers:
+        server.bind(ADDRESS)
+        os.chmod(ADDRESS,0o660)
+        server.listen(8)
+        server.settimeout(15)
+        sweep = time.monotonic()+30
+        while True:
+            now = time.monotonic()
+            if now>=sweep:
+                sweep = now+30
+                with STATE_LOCK:
+                    for key,session in state.items():
+                        if isinstance(key,tuple) and key[-1] not in IN_FLIGHT and ('photos',0) in session:
+                            session[('photos',0)] = [f for f in session[('photos',0)] if f[0]>now]
+            try:
+                conn,_ = server.accept()
             except socket.timeout:
                 continue
-            with conn:
-                conn.settimeout(5)
-                try:
-                    # 拒绝同一 Linux 用户下的 QQ 和其他进程自行调用，核对内核提供的进程归属。
-                    pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                    data = json.loads(conn.makefile('rb').readline(524288))
-                    answer = handle(state, data, uid, pid)
-                except PermissionError:
-                    continue
-                except BlockingIOError:
-                    answer = '模型正在处理定时任务，请稍后再试。'
-                except Exception as error:
-                    print('chat: failed', type(error).__name__, flush=True)
-                    answer = '聊天暂时不可用，请稍后再试。'
-                try:
-                    conn.sendall(json.dumps(answer, ensure_ascii=False).encode()+b'\n')
-                except OSError:
-                    pass
+            if not slots.acquire(blocking=False):
+                # 已满时不允许任务在执行器内部无限堆积，避免客户端已离开却仍产生 API 费用。
+                with conn:
+                    try:
+                        conn.settimeout(0.3)
+                        with conn.makefile('rb') as incoming:
+                            incoming.readline(524288)
+                        conn.sendall(json.dumps('当前服务繁忙，请稍后再试').encode()+b'\n')
+                    except OSError:
+                        pass
+                continue
+            workers.submit(serve_request,state,conn,slots)
 
 
 if __name__ == '__main__':

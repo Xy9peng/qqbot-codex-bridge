@@ -46,7 +46,7 @@ function sessionId(actor) {
 async function request(actor, op, text, direct=false, report=false, picture='') {
     const socket = createConnection('/run/nori-api-model/chat.sock');
     try {
-        socket.setTimeout(94000, () => socket.destroy(new Error('timeout')));
+        socket.setTimeout(215000, () => socket.destroy(new Error('timeout')));
         socket.setEncoding('utf8');
         const room = actor.room ? sessionId({...actor,uid:''}) : '';
         socket.write(JSON.stringify({session:sessionId(actor),room,level:actor.level,direct,report,picture,full:actor.level>0,op,text})+'\n');
