@@ -1,0 +1,117 @@
+// 执行真实入口、权限表及消息去重。所有外部接口在导入时替换。
+import {registerHooks} from 'node:module';
+import {DatabaseSync} from 'node:sqlite';
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+
+const operations=[],out=[];
+const owner='sample-owner';
+const ticket='d'.repeat(32);
+let handler,db,sequence=0,confirmed=true;
+class Store extends DatabaseSync {
+    constructor() { super(':memory:'); db=this; }
+}
+class LocalBot {
+    on(event,start) { if (event==='message') handler=start; }
+    async start() {}
+    async sendText(target,text) { out.push(text); }
+    async sendImage(target,media) {
+        out.push(media.buffer[0]===137?'sketch':'jpeg');
+        return confirmed?{message:{id:'msg'}}:{message:{id:'0'}};
+    }
+}
+
+function answer(req) {
+    operations.push(req);
+    switch(req.op) {
+    case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
+    case 'chat': return '回复';
+    case 'round_ack':
+    case 'art_receipt': return req.accepted;
+    case 'round':
+        if (req.text==='你画我猜') return {sketch:'iVBORw0KGgo'+'A'.repeat(29),ticket};
+        if (req.text==='圆盘') return {closed:true,note:'命中'};
+        return null;
+    case 'art': return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,paragraph:'生成说明'};
+    default: return null;
+    }
+}
+function connect() {
+    let result;
+    return {setTimeout(){},setEncoding(){},destroy(){},write(s){result=answer(JSON.parse(s));},
+            async *[Symbol.asyncIterator](){yield JSON.stringify(result);}};
+}
+globalThis.fixture={LocalBot,Store,connect,config:{appId:'demo',appSecret:'test',ownerOpenId:owner}};
+const mocks=new Map([
+    ['node:fs','export function readFileSync(){return JSON.stringify(globalThis.fixture.config)}'],
+    ['node:net','export const createConnection=globalThis.fixture.connect'],
+    ['node:sqlite','export const DatabaseSync=globalThis.fixture.Store'],
+    ['@tencent-connect/qqbot-nodejs','export const QQBot=globalThis.fixture.LocalBot']
+]);
+const hook=registerHooks({resolve(id,ctx,next){
+    if (!ctx.parentURL?.endsWith('/nori-api-bot.mjs') || !mocks.has(id)) return next(id,ctx);
+    return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(mocks.get(id))};
+}});
+try { await import('./nori-api-bot.mjs'); }
+finally { hook.deregister(); delete globalThis.fixture; }
+
+function emit(content,author=owner,room='',at=true,extra={}) {
+    return handler(null,{content,senderId:author,author:{id:author},groupOpenid:room,
+        rawEventType:!room?'C2C_MESSAGE_CREATE':at?'GROUP_AT_MESSAGE_CREATE':'GROUP_MESSAGE_CREATE',
+        replyTarget:{scope:room?'group':'c2c',targetId:room||author,msgId:'sample-'+(++sequence)},...extra});
+}
+function reset() { operations.length=out.length=0; }
+test('生图有独立回执，续图不复用付费描述',async()=>{
+    reset();
+    await emit('帮我画一张横版水彩山景');
+    await emit('换一张');
+    assert.deepEqual(operations.map(x=>x.op),['art','art_receipt']);
+    assert.equal(operations[1].accepted,true);
+    assert.deepEqual(out.slice(0,2),['jpeg','生成说明']);
+});
+test('同一事件只处理一次，编号零不算成功',async()=>{
+    reset();
+    confirmed=false;
+    const options={replyTarget:{scope:'c2c',targetId:owner,msgId:'repeat'}};
+    await emit('生图 山景',owner,'',true,options);
+    await emit('生图 山景',owner,'',true,options);
+    assert.equal(operations.length,2);
+    assert.equal(operations[1].accepted,false);
+    confirmed=true;
+});
+test('群内抢答跨成员，其他群或明确发给他人的消息忽略',async()=>{
+    reset();
+    await emit('你画我猜','starter','room');
+    assert.deepEqual(out.slice(0,1),['sketch']);
+    assert.equal(operations[1].op,'round_ack');
+    await emit('圆盘','player','elsewhere',false);
+    await emit('圆盘','player','room',false,{mentions:[{is_you:false}]});
+    await emit('圆盘','player','room',false,{refMsgIdx:'other'});
+    assert.equal(operations.length,2);
+    await emit('圆盘','player','room',false);
+    assert.equal(out.at(-1),'命中');
+    assert.notEqual(operations[0].session,operations[2].session);
+    assert.equal(operations[0].room,operations[2].room);
+});
+test('关联管理员仅可私聊查询，撤权后立即失效',async()=>{
+    db.exec("INSERT INTO links VALUES('demo','r','member','peer');"+
+            "INSERT INTO grants(app,room,uid,level,pending) VALUES('demo','r','member',2,0)");
+    reset();
+    await emit('API余额','peer');
+    await emit('API余额','member','r');
+    db.exec("UPDATE grants SET level=0 WHERE uid='member'");
+    await emit('API余额','peer');
+    assert.deepEqual(out,['账本','请私聊','请私聊']);
+});
+test('短句按同一发言人合并，提及、引用和第三人称不续接',async()=>{
+    db.exec("INSERT INTO links VALUES('demo','g','speaker','sample-owner')");
+    reset();
+    const first=emit('请评价这个提议','speaker','g');
+    await new Promise(resolve=>setTimeout(resolve,15));
+    await emit('需要考虑时间','speaker','g',false);
+    await emit('我也这么想','second','g',false);
+    await emit('你觉得呢','second','g',false,{mentions:[{is_you:false}]});
+    await emit('同意','speaker','g',false,{refMsgIdx:'other'});
+    await first;
+    assert.deepEqual(operations.map(x=>[x.op,x.text]),[['chat','请评价这个提议\n需要考虑时间']]);
+});

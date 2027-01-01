@@ -40,6 +40,24 @@ class ArtRefused(Exception):
     """图源、平台或安全审核明确拒绝时结束整轮查询。"""
 
 
+DECODER = threading.Lock()
+
+
+def decode(data,mode):
+    # 所有用户共用单个解码名额，避免多个大图解码进程同时占用服务内存。
+    if not DECODER.acquire(timeout=5):
+        raise TimeoutError()
+    try:
+        process = subprocess.run(['/usr/bin/python3','-I','-B',str(Path(__file__).with_name('nori_picture.py')),mode],
+                                 input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                 env={'PATH':'/usr/bin'},timeout=5)
+        if process.returncode:
+            raise ValueError()
+        return process.stdout
+    finally:
+        DECODER.release()
+
+
 def picture(url, sticker=False, *, public_art=False):
     """隔离解码 QQ url，返回看图用 JPEG。sticker 模式返回收藏文件与预览，public_art 仅允许固定图库路径。"""
     if not isinstance(url,str) or len(url)>8192 or re.search(r'[\s\\\x00-\x1f]',url):
@@ -49,7 +67,7 @@ def picture(url, sticker=False, *, public_art=False):
     if public_art:
         if re.fullmatch(r'https://pbs\.twimg\.com/media/[\w-]{6,80}\.(?:jpg|png|jpeg)(?:\?name=(?:orig|large|medium|small))?',url):
             loc = loc._replace(query='name=medium')
-        elif not PIX_IMAGE.fullmatch(url) and not re.fullmatch(r'https://cdn\.donmai\.us/(?:sample|original)/[a-f0-9]{2}/[a-f0-9]{2}/(?:sample-)?[a-f0-9]{32}\.(?:jpg|png)',url):
+        elif not UPLOAD.fullmatch(url) and not PIX_IMAGE.fullmatch(url) and not re.fullmatch(r'https://cdn\.donmai\.us/(?:sample|original)/[a-f0-9]{2}/[a-f0-9]{2}/(?:sample-)?[a-f0-9]{32}\.(?:jpg|png)',url):
             raise ValueError()
     elif loc.scheme not in ('http','https') or loc.netloc.lower() not in HOSTS or not loc.path.startswith('/'):
         raise ValueError()
@@ -67,7 +85,7 @@ def picture(url, sticker=False, *, public_art=False):
         else:
             conn.request('GET',loc.path+('?' + loc.query if loc.query else ''))
         res = conn.getresponse()
-        if public_art and res.status in (401,403,451):
+        if public_art and res.status in (401,403,429,451):
             raise ArtRefused('图源拒绝读取，已停止查询')
         if res.status!=200 or int(res.getheader('Content-Length') or 0)>5242880:
             raise ValueError()
@@ -76,12 +94,7 @@ def picture(url, sticker=False, *, public_art=False):
         conn.close()
     if len(raw)>5242880 or not raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n',b'GIF8')):
         raise ValueError()
-    proc = subprocess.run(['/usr/bin/python3','-I','-B',str(Path(__file__).with_name('nori_picture.py')),
-                           'sticker' if sticker else 'art' if public_art else 'vision'],input=raw,timeout=5,env={'PATH':'/usr/bin'},
-                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-    if proc.returncode:
-        raise ValueError()
-    review = proc.stdout
+    review = decode(raw,'sticker' if sticker else 'art' if public_art else 'vision')
     if sticker and not review.startswith(b'\xff\xd8\xff'):
         size = int.from_bytes(review[:4],'big')
         if not 14<=size<=5242880 or review[4:10] not in (b'GIF87a',b'GIF89a') or review[3+size:4+size]!=b';':
@@ -206,9 +219,63 @@ def recent_art(scope):
         return keys
 
 
+def signatures(frame):
+    """精确摘要加可选的局部明暗梯度。只对已解码的 JPEG 计算。"""
+    result = [hashlib.sha256(frame).hexdigest()]
+    if frame.startswith(b'\xff\xd8\xff') and frame.endswith(b'\xff\xd9') and len(frame)<=290000:
+        try:
+            sig = decode(frame,'gradient')
+            if re.fullmatch(b'[0-9a-f]{16}',sig):
+                result.append('gradient:'+sig.decode())
+        except (OSError,ValueError,subprocess.SubprocessError):
+            pass
+    return result
+
+
+def repeated(history,keys):
+    if history.intersection(keys):
+        return True
+    for key in keys:
+        if key.startswith('gradient:'):
+            for old in history:
+                if re.fullmatch('gradient:[a-f0-9]{16}',old) and bin(int(old[9:],16)^int(key[9:],16)).count('1')<=3:
+                    return True
+    return False
+
+
+FILE_PAGE = re.compile(r'commons\.wikimedia\.org/wiki/File:([\w%(),.\-]{1,200}\.(?i:jpe?g|png))')
+UPLOAD = re.compile(r'https://upload\.wikimedia\.org/wikipedia/commons/[0-9a-f]/[0-9a-f]{2}/([\w%(),.\-]{1,200}\.(?i:jpe?g|png))')
+
+
+def commons(link):
+    """重新从固定 API 读取本轮被引用的公开文件页，仅限 CC0 或公有领域。"""
+    from urllib.parse import unquote
+    name = unquote(FILE_PAGE.fullmatch(link[8:])[1]).replace('_',' ')
+    if not re.fullmatch(r'[\w (),.\-]+',name):
+        raise ValueError()
+    title = 'File:'+name
+    params = dict(format='json',formatversion=2,action='query',titles=title,
+                  prop='imageinfo',iiprop='mime|size|extmetadata|url')
+    forbidden = re.compile('偷拍|成人向|裸|色情|私密|幼态|未成年|性化|nsfw|nude|nudity|naked|sexual|explicit|porn|r-?18',re.I)
+    if forbidden.search(name):
+        raise ArtRefused('文件名称未通过审核')
+    record, = gallery_json('commons.wikimedia.org','/w/api.php?'+urlencode(params))['query']['pages']
+    info, = record['imageinfo']
+    rights = info['extmetadata']
+    if forbidden.search(str(rights)):
+        raise ArtRefused('文件来源未通过检查，已停止查询')
+    image = UPLOAD.fullmatch(info['url'])
+    if (record['title']!=title or record.get('missing') or not image
+            or rights['LicenseShortName']['value'] not in ('CC0','Public domain')
+            or info['mime'] not in ('image/jpeg','image/png') or not 0<info['size']<=5242880
+            or unquote(image[1]).replace('_',' ')!=name):
+        raise ValueError()
+    return info['url']
+
+
 def reserve(scope,keys):
     with ART_LOCK:
-        if recent_art(scope).intersection(keys) or len(PENDING)>=128:
+        if repeated(recent_art(scope),keys) or len(PENDING)>=128:
             return None
         ticket = secrets.token_hex(16)
         PENDING[ticket] = (time.monotonic()+240,scope,keys)
@@ -292,7 +359,7 @@ def post_stats(author,post):
     try:
         conn.request('GET','/'+author+'/status/'+post,headers={'User-Agent':'Nori/1.0'})
         res = conn.getresponse()
-        if res.status in (401,403,451):
+        if res.status in (401,403,429,451):
             raise ArtRefused('原帖拒绝访问，已停止查询')
         if res.status==200:
             data = json.loads(res.read(512000))['tweet']
@@ -324,7 +391,7 @@ TAG_HINTS = {
 # 2026/12/30 16:23:20  Maintainers  三路仅传作品关键词，失败时不泄露服务配置或原始响应。
 def gallery_json(host,path):
     """通过既有代理读取固定 host 的公开 path，返回限长 JSON。拒绝重定向，不带身份凭据。"""
-    if host not in ('danbooru.donmai.us','api.lolicon.app','www.pixiv.net'):
+    if host not in ('danbooru.donmai.us','api.lolicon.app','www.pixiv.net','commons.wikimedia.org'):
         raise ValueError()
     port = os.environ.get('NORI_PROXY_PORT')
     conn = http.client.HTTPSConnection('127.0.0.1' if port else host,int(port) if port else 443,timeout=6)
@@ -333,7 +400,7 @@ def gallery_json(host,path):
             conn.set_tunnel(host,443)
         conn.request('GET',path,headers={'User-Agent':'Nori/1.0'})
         response = conn.getresponse()
-        if response.status in (401,403,451) and host=='www.pixiv.net':
+        if response.status in (401,403,429,451) and host in ('www.pixiv.net','commons.wikimedia.org'):
             raise ArtRefused('图源拒绝访问，已停止查询')
         if response.status!=200:
             raise OSError('gallery unavailable')
@@ -474,12 +541,20 @@ def live_search(topic,scope,seen,review,issues,alias=''):
     seen.update(recent_art(scope))
     checked = fetched = 0
     deadline = time.monotonic()+36
-    pages = [(word,n) for n in range(1,2 if alias else 4)]
+    pages = [(word,n) for n in range(1,3 if alias else 4)]
+    alternate = {'蒂法':'Tifa Lockhart','最终幻想7蒂法':'ティファ・ロックハート FF7',
+                 '原神雷电将军':'雷電将軍 原神','绝区零星见雅':'星見雅 ゼンレスゾーンゼロ',
+                 '崩坏星穹铁道卡芙卡':'カフカ 崩壊スターレイル'}.get(word.replace(' ',''))
+    if alternate and not alias:
+        pages.append((alternate,1))
     if '立绘' in topic and not alias:
         standing = ('アークナイツ:エンドフィールド 立ち絵' if re.sub('[：:]','',word)=='明日方舟终末地'
                     else word+' 立绘')
         pages.insert(0,(standing,1))
     for term,page in pages:
+        if time.monotonic()>deadline:
+            issues.add('检索超时')
+            return
         try:
             rows = pixiv_candidates(term,'Pixiv',False,page=page)
         except TimeoutError:
@@ -504,14 +579,14 @@ def live_search(topic,scope,seen,review,issues,alias=''):
             except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,http.client.HTTPException):
                 issues.add('下载或解码失败')
             else:
-                digest = hashlib.sha256(image).hexdigest()
+                marks = signatures(image)
                 if len(image)>290000:
                     issues.add('图片超过发送限制')
-                elif digest not in seen:
-                    seen.add(digest)
+                elif not repeated(seen,marks):
+                    seen.update(marks)
                     checked += 1
                     if review(image):
-                        ticket = reserve(scope,[key,digest])
+                        ticket = reserve(scope,[key]+marks)
                         if ticket:
                             return dict(art=base64.b64encode(image).decode(),art_ticket=ticket,
                                         paragraph='Pixiv 作品原帖\nhttps://www.pixiv.net/artworks/'+pid)
@@ -651,7 +726,7 @@ def direct_art(text,topic,scope,review):
     outfits = {'内衣':('lingerie','ランジェリー'),'露背':('bare_back','背中'),
                '比基尼':('bikini','ビキニ'),'深v':('plunging_neckline','胸の谷間')}
     outfit,style = next((pair for k,pair in outfits.items() if k in text.lower()),('',''))
-    seen = art_history(scope)
+    seen = recent_art(scope)
     label = name.replace('_',' ') or '插画'
     errors = (OSError,ValueError,TypeError,KeyError,AttributeError,http.client.HTTPException)
     deadline = time.monotonic()+56
@@ -665,7 +740,7 @@ def direct_art(text,topic,scope,review):
         issues.add('图源暂时不可用')
         ranked = []
     checked = downloads = 0
-    reserve = []
+    backup = []
     attempted = set(seen)
     # 首选原帖热度排序。已有命中时不把关键词额外提交给其他服务。
     for step in range(2):
@@ -688,7 +763,7 @@ def direct_art(text,topic,scope,review):
                         issues.add('图源暂时不可用')
                         continue
             picks = [g[i] for i in range(8 if rating=='g' else 4) for g in groups if i<len(g)]
-            ranked = [row[:3] for row in sorted(picks,key=lambda row:-row[3])] + reserve
+            ranked = [row[:3] for row in sorted(picks,key=lambda row:-row[3])] + backup
         # 跳过其他来源已推送的同一作品，再在靠前的候选中抽选。失败沿用原有核图上限。
         ranked = art_draw([row for row in ranked if not attempted.intersection(row[0])])
         for pos,(keys,url,caption) in enumerate(ranked):
@@ -715,11 +790,12 @@ def direct_art(text,topic,scope,review):
             checked += 1
             if not review(label,image):
                 if step==0 and rating!='q':
-                    reserve = ranked[pos+1:]
+                    backup = ranked[pos+1:]
                     break
                 continue
-            art_history(scope,keys+[digest])
-            return dict(paragraph=label+caption,art=base64.b64encode(image).decode())
+            ticket = reserve(scope,keys+signatures(image))
+            if ticket:
+                return dict(paragraph=label+caption,art=base64.b64encode(image).decode(),art_ticket=ticket)
     if time.monotonic()>deadline:
         issues.add('检索超时')
     if issues:
@@ -768,6 +844,9 @@ def art_link(output,scope='',review=None,*,fashion=False,require_image=False,liv
                     continue
                 if key[3]:
                     continue
+                if live is not None and FILE_PAGE.fullmatch(url):
+                    links.append('https://'+url)
+                    continue
                 if re.fullmatch(r'(?:www\.)?(?:(?:x|twitter)\.com/[A-Za-z0-9_]{1,15}/status/\d+|'
                                 r't\.me/[A-Za-z0-9_]{4,40}/\d+|hoyolab\.com/article/\d+|'
                                 r'artstation\.com/artwork/[\w-]+|pixiv\.net/(?:en/)?artworks/\d+|'
@@ -780,7 +859,7 @@ def art_link(output,scope='',review=None,*,fashion=False,require_image=False,liv
                 if len(posts)==1 and any(not re.search(r'(^|\.)(x\.com|twitter\.com|t\.me|twimg\.com)$',k[0]) for k in keys):
                     links.append('https://'+posts[0])
     if live is not None:
-        links = [link for link in links if POST.fullmatch(link[8:]) or
+        links = [link for link in links if POST.fullmatch(link[8:]) or FILE_PAGE.fullmatch(link[8:]) or
                  re.fullmatch(r'https://(?:www\.)?pixiv\.net/(?:en/)?artworks/[0-9]{1,12}',link)]
     if not claimed:
         return '没有找到符合条件的作品'
@@ -792,7 +871,7 @@ def art_link(output,scope='',review=None,*,fashion=False,require_image=False,liv
         return '暂时无法核对图片，不发送未经核实的作品'
     if not scope:
         return '作品原帖\n'+min(links,key=lambda link: not POST.fullmatch(link[8:]))
-    seen = art_history(scope) if live is None else recent_art(scope) | live
+    seen = recent_art(scope) | (live or set())
     candidates = {}
     posts = {}
     deadline = time.monotonic()+42
@@ -834,9 +913,9 @@ def art_link(output,scope='',review=None,*,fashion=False,require_image=False,liv
                    'X 原帖 │ 互动数据不可用' if key.startswith('x:') else '作品原帖')
         result = dict(paragraph=caption+'\n'+link)
         selected = [key]
-        if live is not None and key.startswith('pix:'):
+        if live is not None and (key.startswith('pix:') or FILE_PAGE.fullmatch(link[8:])):
             try:
-                photo = original_image(key[4:])
+                photo = original_image(key[4:]) if key.startswith('pix:') else commons(link)
             except TimeoutError:
                 issues.add('原帖读取超时')
                 continue
@@ -859,22 +938,22 @@ def art_link(output,scope='',review=None,*,fashion=False,require_image=False,liv
             except (ValueError,OSError,RuntimeError,subprocess.SubprocessError,http.client.HTTPException):
                 issues.add('图片下载或解码失败')
                 continue
-            digest = hashlib.sha256(image).hexdigest()
-            if digest in seen:
+            marks = signatures(image)
+            if repeated(seen,marks):
                 continue
             if len(image)>290000:
                 issues.add('图片超过发送大小限制')
                 continue
             # 审核调用单列，不把模型异常误报成下载失败。每轮至多审核两个不同画面。
-            seen.add(digest)
+            seen.update(marks)
             checked += 1
             if not review(image):
                 if checked>=2:
                     break
                 continue
-            selected.append(digest)
+            selected.extend(marks)
             result['art'] = base64.b64encode(image).decode()
-        if live is None:
+        if live is None and 'art' not in result:
             art_history(scope,selected)
         else:
             ticket = reserve(scope,selected)

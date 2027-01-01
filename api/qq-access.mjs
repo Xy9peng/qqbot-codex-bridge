@@ -28,7 +28,8 @@ export function access(db,app,memberPage) {
   let proposal;
 
   /** 从 SDK 消息 msg 取身份，拒绝来源不符事件；返回场景、级别和申请记录，无写入。 */
-  function identify(msg) {
+  function identify(msg,allowPassive=false) {
+    let gameOnly=false;
     const target=msg.replyTarget, uid=msg.author?.id;
     if (!target?.msgId || !target.targetId || typeof uid!=='string' || !uid || msg.author.isBot) return;
     const group=target.scope==='group';
@@ -43,7 +44,11 @@ export function access(db,app,memberPage) {
       // 非 @ 事件只有明确以名字开头才唤醒，不把普通讨论转给模型。
       if (msg.rawEventType!=='GROUP_AT_MESSAGE_CREATE' &&
           !(msg.rawEventType==='GROUP_MESSAGE_CREATE' &&
-            (wake.test((msg.content||'').trim()) || msg.mentions?.some(m=>m.is_you===true)))) return;
+            (wake.test((msg.content||'').trim()) || msg.mentions?.some(m=>m.is_you===true)))) {
+        if (!allowPassive || msg.rawEventType!=='GROUP_MESSAGE_CREATE' ||
+            (msg.mentions??msg.raw?.mentions)?.length || msg.refMsgIdx || msg.attachments?.length) return;
+        gameOnly=true;
+      }
     } else if (target.scope!=='c2c' || msg.rawEventType!=='C2C_MESSAGE_CREATE' || target.targetId!==uid) return;
     const room=group?target.targetId:'';
     const peer=group?link.get(app,room,uid)?.peer:uid;
@@ -52,7 +57,7 @@ export function access(db,app,memberPage) {
     const grant=room && row?.level && (!row.until_ms || row.until_ms>Date.now()) ? row : peer?find.get(app,'',peer):row;
     const level=peer && master===peer ? 3 : grant && (!grant.until_ms || grant.until_ms>Date.now()) ? grant.level : 0;
     const text=(msg.content||'').trim();
-    return {uid,room,level,row:grant,master,peer,nickname:msg.author.name,mentions:msg.mentions??msg.raw?.mentions??[],
+    return {uid,room,level,gameOnly,row:grant,master,peer,nickname:msg.author.name,mentions:msg.mentions??msg.raw?.mentions??[],
       text:room?text.replace(/^<@!?\d+>\s*/,'').replace(wake,'').trim():text};
   }
 
@@ -253,5 +258,14 @@ export function access(db,app,memberPage) {
     proposal={...op,code,prompt,expires:Date.now()+300000};
     return prompt;
   }
-  return {identify,manage};
+  function billing(actor) {
+    if (!actor || actor.room || actor.mentions.length) return 0;
+    if (actor.master===actor.uid) return 3;
+    const current=db.prepare('SELECT 1 FROM grants WHERE app=? AND room=? AND uid=? AND level=2 AND pending=0 AND (until_ms=0 OR until_ms>?)');
+    if (current.get(app,'',actor.uid,Date.now())) return 2;
+    const linked=db.prepare('SELECT 1 FROM links l JOIN grants g ON l.app=g.app AND l.room=g.room AND l.member=g.uid '+
+      'WHERE l.app=? AND l.peer=? AND g.level=2 AND g.pending=0 AND (g.until_ms=0 OR g.until_ms>?) LIMIT 1');
+    return linked.get(app,actor.uid,Date.now())?2:0;
+  }
+  return {identify,manage,billing};
 }

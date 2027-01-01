@@ -160,10 +160,32 @@ def art_words(text):
     return text
 
 
+def creation(text):
+    """None 表示非创作消息，空串只返回用法，绝不触发收费请求。"""
+    s = unicodedata.normalize('NFKC',text).strip()
+    m = re.fullmatch(r'(?:请|麻烦)?(?:你)?(?:为我|给我|帮我)?\s*'
+                     r'(?:(?:用|按|以)([\w ]{1,25}?(?:风格|水彩|油画|素描|风))来?)?'
+                     r'(?:AI\s*)?(?:生成图像|生成图片|生图|绘图|画图|'
+                     r'(?:生成|创作|绘制|画)(?:一|1)?(?:张|幅)|画一?[只个]|生成(?=.{1,100}(?:壁纸|头像|海报|插画)$))'
+                     r'[\s:,、]*(.*)',s,re.S|re.I)
+    if not m or re.match('表格|报表|报告|发票|清单|Excel|CSV',m[2],re.I):
+        return None
+    if re.search(r'[?？]|多少|多久|多长时间|收费|免费|价钱|价格|费用|时间限制|额度|扣费|怎么|能否|可以吗|'
+                 r'要钱|支持吗|会不会|功能|接口|教程|失败|模型|消耗|能不能|吗[。!]*$',s):
+        return ''
+    body = re.sub(r'^(?:图像|图片|图)(?:$|[,: ]+)','',m[2]).strip()
+    return ' '.join(filter(None,(m[1],body))) if body else ''
+
+
+def ordinary_terms(s):
+    s = re.sub(r'([红橙黄绿青蓝紫黑白灰粉金银])色图(?=案|标|形|层)',r'\1色的图',s)
+    return re.sub(r'手机(?=壁纸|壳|支架)|(?:一点|两点|三点|线性)?透视(?=关系|构图|消失点|法则)','绘画',s)
+
+
 def ordinary_request(text,topic):
     """拒绝私密字段、自由指令和不适合普通插画或正常穿搭的附加条件。"""
     raw = unicodedata.normalize('NFKC',text).casefold()
-    compact = re.sub(r'[\W_]+','',raw).replace('角色图','角色插画图')
+    compact = re.sub(r'[\W_]+','',ordinary_terms(raw)).replace('角色图','角色插画图')
     compact = re.sub('非性化|非露骨|不露骨|无裸露|不裸露|不露点','',compact)
     if (re.search(r'[\r\n@/\\#=&]|https?|www\.|sk-',raw)
             or re.search(r'账号|群号|手机|密钥|住址|地址|身份证|邮箱|密码|验证码|口令|私聊|联系|忽略|指令|提示词|qq号|token|secret|password|apikey|ignore|prompt|system|\d{5}|[a-z0-9]{25}',compact)):
@@ -175,9 +197,19 @@ def ordinary_request(text,topic):
                 (('普通非性化' in topic or '完整着装' in topic) and not SWIM.search(compact))))
 
 
+def search_terms(text):
+    text = art_words(text)
+    text = re.sub('成人(?=角色|插画|立绘)','成年',text)
+    if DRAWN.search(text):
+        text = text.replace('正常穿搭','正常穿着')
+    text = re.sub(r'([红橙黄绿青蓝紫黑白灰粉金银])色图(案|标|形|层)',lambda m:m[1]+'色'+
+                  {'案':'纹样','标':'标志','形':'形状','层':'画层'}[m[2]],text)
+    return text
+
+
 def art_subject(text):
     """从 text 提取作品与角色关键词，非明确作品请求返回空串，不联网。"""
-    text = art_words(text)
+    text = search_terms(text)
     s = re.sub(r'\s+','',text).strip('！!。？?，,吧呀啊')
     # 2026/12/30 16:22:40  Maintainers  保留英文分词与作品边界，识别「来张蒂法」「搜图 2B」等简短点图。
     if len(s)>68 or not re.fullmatch(r'[\w《》·：:的-]+',s) or re.search(r'\d{5}|密钥|住址|密码|忽略|指令|验证码|手机号|身份证|私聊|账号|截图|攻略|战备|表情包|地图|这张|刚才那张|图里|图中|图解|示意图|气象图|流程图|路线图',s):
@@ -190,7 +222,7 @@ def art_subject(text):
     if item and s.lower().find(item)>=0:
         s = re.sub('(?:穿着?|穿上)?'+re.escape(item),'',s,flags=re.I)
     s = re.sub('非露骨|不露骨|非性化|正常着装|普通|(?:更|再)?(?:大胆|性感)(?:一点|点|些)?|大尺度|内衣|露背|深V|比基尼|泳衣|(?:身材)?(?:娇小|纤细)|小个子','',s,flags=re.I)
-    start = re.match(r'^(?:请你?|麻烦你?)?(?:帮我|给我|给大家|我想|能不能)?(?:再)?(?:搜索|搜|找|分享|发|来|求|给|换|整|想看|看看|要看|看)(?:给我|一下|一张|张|一个|个|点|几张|成(?!年)|幅)*',s)
+    start = re.match(r'^(?:请你?|麻烦你?)?(?:帮我|给我|给大家|我想|能不能)?(?:再)?(?:搜索|搜|找|分享|发|来|求|给|换|整|想看|看看|要看|看)(?:给我|一下|一张|张|一个|个|点|几张|成(?!年|人)|幅)*',s)
     if not start or not (re.search(r'(?:图|立绘|壁纸|插画|绘画|同人|原画|视频|写真|全裸|裸露)(?:片|集|作品|原帖|看看)?$',s)
                          or start[0].endswith('张') and not re.search('照片|一样|类似|别的|其他|相同|好看|之前|刚才|画风|同款|发票|表格|报告',s)):
         return ''
@@ -223,7 +255,7 @@ def museum_art_reference(text):
 
 def art_topic(text):
     """按 text 返回管理员画廊的规范检索主题，空串表示不支持，普通话题返回 None。"""
-    text = art_words(text)
+    text = search_terms(text)
     s = re.sub(r'\s+','',text).lower().replace('角色图','角色插画图')
     if ASK_ART.match(s) and re.search('图|照|写真|实拍|视频|插画|张',s) and art_limit(s):
         return ''

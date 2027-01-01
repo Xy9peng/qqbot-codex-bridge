@@ -1,0 +1,220 @@
+"""离线回归。用内存消息、临时账本和几何图形验证模型服务接口。"""
+import base64
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from unittest.mock import Mock,patch
+
+import nori_chat as chat
+import nori_create as create
+import nori_media as media
+import nori_model as model
+import nori_rounds as rounds
+import nori_usage as meter
+
+# 测试响应只供模拟服务使用，运行时代码没有内置题目或图库。
+def specimen(word='圆盘'):
+    return json.dumps(dict(answer=word,aliases=[],strokes=[
+        ['oval',12,12,88,88],['line',20,50,80,50],['line',50,18,50,82]]))
+
+
+def frame(quality):
+    return subprocess.check_output(['/usr/bin/python3','-I','-B','-c',"""
+import sys,gi
+gi.require_version('GdkPixbuf','2.0')
+from gi.repository import GLib,GdkPixbuf
+data=bytes(220 if (x//14+y//18)%2 else 10 for y in range(128) for x in range(144) for _ in range(3))
+pic=GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data),GdkPixbuf.Colorspace.RGB,False,8,144,128,432)
+sys.stdout.buffer.write(pic.save_to_bufferv('jpeg',['quality'],[sys.argv[1]])[1])
+""",str(quality)],env={'PATH':'/usr/bin'})
+
+
+class Features(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        use = stack.enter_context
+        temp = use(tempfile.TemporaryDirectory())
+        use(patch.dict(os.environ,{'OPENAI_API_KEY':'test','NORI_BACKEND':'openai','NORI_PREFS':temp},clear=True))
+        use(patch.dict(sys.modules,pwd=Mock()))['pwd'].getpwnam.return_value.pw_uid=123
+        original = model.Path.read_text
+        use(patch.object(model.Path,'read_text',lambda p,*a,**kw:
+            '0::/system.slice/nori-api-bot.service' if str(p).startswith('/proc/') else original(p,*a,**kw)))
+        for cache in (media.PENDING,media.ART_SEEN,create.cooldowns):
+            use(patch.dict(cache,clear=True))
+        use(patch.object(create,'lobby',rounds.Lobby()))
+        self.api = use(patch.object(create,'api',side_effect=AssertionError('unexpected API')))
+        use(patch('http.client.HTTPSConnection',side_effect=AssertionError('network forbidden')))
+        self.uid,self.room = 'a'*64,'b'*64
+        self.day = dt.datetime.now(meter.BEIJING).date().isoformat()
+        self.usage = dict(input_tokens=2,output_tokens=100,total_tokens=102,
+                          input_tokens_details={'text_tokens':2,'image_tokens':0})
+
+    def call(self,text='',op='round',**extra):
+        req = dict(op=op,room=self.room,session=self.uid,direct=True,text=text,level=2,full=True)
+        req.update(extra)
+        return model.handle({},req,123,2)
+
+    def enable(self):
+        os.environ.update(NORI_IMAGE_MODEL=meter.IMAGE_MODEL,NORI_IMAGE_PRICE='flare-standard-5-8-30',
+                          NORI_IMAGE_DAILY_LIMIT='2',NORI_IMAGE_RESERVE_USD='0.1',NORI_IMAGE_DAILY_USD='1')
+        meter.reply(dict(text='校准额度 2 2099-01-01',level=3),True,calibrate=True)
+
+    def test_game_model_then_first_correct(self):
+        self.api.side_effect = [dict(status='completed',usage=self.usage,output=[
+            dict(type='message',content=[dict(type='output_text',text=specimen())])])]
+        question = self.call('你画我猜 动物 简单')
+        self.assertTrue(base64.b64decode(question['sketch']).startswith(b'\x89PNG'))
+        self.assertEqual(set(question),{'sketch','ticket'})
+        endpoint,body,timeout = self.api.call_args.args
+        self.assertEqual((endpoint,timeout,body['store'],body['tools']),('responses',24,False,[]))
+        self.assertNotIn(self.room,body['input'])
+        self.assertEqual(json.loads(body['input'])['theme'],'动物')
+        ack = dict(ticket=question['ticket'],accepted=True)
+        self.assertFalse(self.call(op='round_ack',session='c'*64,**ack))
+        self.assertTrue(self.call(op='round_ack',**ack))
+        self.assertFalse(self.call(op='round_ack',**ack))
+        self.assertIsNone(self.call('圆盘',direct=False,room='d'*64))
+        winner = self.call('圆盘',direct=False,session='c'*64)
+        self.assertTrue(winner['closed'])
+        self.assertIsNone(self.call('抢答 圆盘',direct=False))
+        self.assertIn('1 分',self.call('猜图积分',session='c'*64)['note'])
+        self.assertIn('20 秒',self.call('下一题')['note'])
+        self.api.assert_called_once()
+
+    def test_round_refusal_and_limits(self):
+        r = rounds.Lobby()
+        cmd = dict(op='round',direct=True,text='你画我猜')
+        self.assertIsNone(r.dispatch('g','a',dict(cmd,direct=False),specimen))
+        question = r.dispatch('g','a',cmd,lambda _:specimen())
+        self.assertFalse(r.dispatch('g','a',dict(op='round_ack',accepted=False,ticket=question['ticket']),None))
+        self.assertIsNone(r.dispatch('g','b',dict(cmd,text='圆盘'),None))
+        self.assertNotIn('sketch',r.dispatch('h','a',cmd,lambda _: 'invalid'))
+        for payload in ['{}',specimen().replace('88','100'),specimen('https://example.org'),specimen().replace('line','script')]:
+            with self.assertRaises(ValueError):
+                rounds.draw(payload)
+        for _ in range(60):
+            meter.hold('puzzle')
+        with self.assertRaises(ValueError):
+            meter.hold('puzzle')
+
+    def test_no_duplicate_sketch(self):
+        r = rounds.Lobby()
+        cmd = dict(op='round',direct=True,text='你画我猜')
+        with patch.object(rounds.time,'monotonic',return_value=100):
+            started = r.dispatch('g','a',cmd,lambda _:specimen())
+            r.dispatch('g','a',dict(op='round_ack',accepted=True,ticket=started['ticket']),None)
+        with patch.object(rounds.time,'monotonic',return_value=201):
+            second = r.dispatch('g','a',dict(cmd,text='下一题'),lambda _:specimen('餐盘'))
+            self.assertNotIn('sketch',second)
+
+    def test_creation_gate(self):
+        self.assertIn('关闭',self.call('生成一张山景','art',room='')['paragraph'])
+        self.enable()
+        for text in ['生图要多久','画一张图要多少钱','生成图片多少钱','画一幅','画一张 https://example.org','画一张偷拍']:
+            self.assertNotIn('art',self.call(text,'art',room=''))
+        self.assertNotIn('art',self.call('画一张山景','art',level=1,room=''))
+        self.assertNotIn('art',self.call('画一张山景','art',direct=False,room=''))
+        for prompt in ['手机壁纸','红色图标','蓝色图案的帽子','带有透视关系的街景','正常穿着的成年角色插画']:
+            self.assertTrue(chat.ordinary_request(prompt,'普通非性化'))
+        for prompt in ['手机号','手机壁纸 账号','透视装','蓝色图案的帽子 偷拍']:
+            self.assertFalse(chat.ordinary_request(prompt,'普通非性化'))
+        self.api.assert_not_called()
+
+    def test_generated_picture_requires_receipt(self):
+        self.enable()
+        self.api.side_effect = [dict(results=[dict(flagged=False)]),
+                                dict(usage=self.usage,data=[dict(b64_json=base64.b64encode(frame(93)).decode())])]
+        with patch.object(model,'openai_reply',return_value=('YES',None)) as verify:
+            result = self.call('用水彩风画一张横版山景','art',room='')
+        self.assertTrue(result['art'].startswith('/9j/'))
+        self.assertTrue(verify.call_args.kwargs['verify_art'])
+        request = self.api.call_args.args[1]
+        self.assertIn('水彩风',request['prompt'])
+        self.assertEqual(request['size'],'1536x1024')
+        self.assertFalse(media.art_history(('qq','',self.uid)))
+        self.assertTrue(self.call(op='art_receipt',room='',ticket=result['art_ticket'],accepted=True))
+        self.assertTrue(media.art_history(('qq','',self.uid)))
+        self.assertIn('分钟',self.call('画一张山景','art',room='')['paragraph'])
+        book = meter.load(self.day)[1]
+        self.assertEqual((book['image_cost'],book['image']),(3010000,1))
+
+    def test_unknown_cost_fails_closed(self):
+        self.enable()
+        self.api.side_effect = [dict(results=[dict(flagged=False)]),TimeoutError()]
+        self.assertIn('超时',self.call('画一张山景','art',room='')['paragraph'])
+        self.assertEqual(meter.load(self.day)[1]['missing'],1)
+        with self.assertRaises(ValueError):
+            meter.hold('image')
+        self.assertEqual(self.api.call_count,2)
+
+    def test_shared_decoder_bound(self):
+        with patch.object(media,'DECODER') as guard,patch.object(media.subprocess,'run') as proc:
+            guard.acquire.return_value = False
+            with self.assertRaises(TimeoutError):
+                media.decode(b'','art')
+            proc.assert_not_called()
+            guard.acquire.return_value = True
+            proc.return_value.returncode = 1
+            with self.assertRaises(ValueError):
+                media.decode(b'','art')
+            guard.release.assert_called_once()
+
+    def test_budget_and_roles(self):
+        request = dict(level=2,text='API余额')
+        self.assertNotIn('美元',meter.reply(request,False))
+        self.assertNotIn('美元',meter.reply(dict(request,level=1),True))
+        self.assertNotIn('预计剩余',meter.reply(dict(request,text='校准额度 2 2099-01-01'),True,calibrate=True))
+        self.enable()
+        self.assertIn('预计剩余',meter.reply(request,True))
+        for _ in range(2):
+            meter.hold('image')
+            with self.assertRaises(ValueError):
+                meter.hold('image')
+            meter.record(meter.IMAGE_MODEL,dict(usage=self.usage))
+        with self.assertRaises(ValueError):
+            meter.hold('image')
+
+    def test_safe_terms(self):
+        for text in ('来张普通成人插画','来张正常穿搭的成年角色立绘','来张红色图标插画','来张蓝色图案的普通插画'):
+            topic = chat.art_topic(text)
+            self.assertTrue(chat.ordinary_request(text,topic),text)
+            self.assertNotIn('【人】',topic)
+            self.assertNotIn('【正常】',topic)
+        self.assertIn('成年',chat.art_topic('来张普通成人插画'))
+
+    def test_gradient_tolerance(self):
+        seen = {'gradient:aaaaaaaaaaaaaaaa'}
+        self.assertTrue(media.repeated(seen,['gradient:aaaaaaaaaaaaaaad']))
+        self.assertFalse(media.repeated(seen,['gradient:aaaaaaaaaaaaaaa5']))
+
+    def test_source_and_fingerprint(self):
+        link = 'https://commons.wikimedia.org/wiki/File:Lake.jpg'
+        src = 'https://upload.wikimedia.org/wikipedia/commons/e/ef/Lake.jpg'
+        source = dict(type='web_search_call',status='completed',action=dict(sources=[dict(url=link)]))
+        message = dict(type='message',content=[dict(text='已核实',annotations=[dict(type='url_citation',url=link)])])
+        rights = {'LicenseShortName':dict(value='CC0')}
+        info = dict(extmetadata=rights,mime='image/jpeg',url=src,size=2000)
+        metadata = dict(query={'pages':[dict(title='File:Lake.jpg',imageinfo=[info])]})
+        with patch.object(media,'gallery_json',return_value=metadata),patch.object(media,'picture',return_value=frame(92)) as get:
+            self.assertIsInstance(media.art_link([message],'scope',lambda _:True,live=set()),str)
+            get.assert_not_called()
+            result = media.art_link([source,message],'scope',lambda _:True,live=set())
+            self.assertTrue(media.acknowledge('scope',result['art_ticket'],True))
+            get.assert_called_once_with(src,public_art=True)
+            self.assertTrue(media.repeated(media.art_history('scope'),media.signatures(frame(83))))
+            rights['LicenseShortName']['value']='Unknown'
+            with self.assertRaises(ValueError):
+                media.commons(link)
+
+    def test_tool_claims(self):
+        answer='已联网查到最新价格'
+        self.assertNotEqual(model.grounded(answer,[]),answer)
+        self.assertNotEqual(model.grounded(answer,[dict(type='web_search_call',status='failed')]),answer)
+        self.assertEqual(model.grounded(answer,[dict(type='web_search_call',status='completed')]),answer)
+        self.assertNotIn('发送成功',model.grounded('我已发送成功',[]))

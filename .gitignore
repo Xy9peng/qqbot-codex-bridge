@@ -41,6 +41,10 @@
 !/api/nori_chat.py
 !/api/nori_guide.py
 !/api/nori_media.py
+!/api/nori_create.py
+!/api/nori_rounds.py
+!/api/test_api_features.py
+!/api/gateway.test.mjs
 !/api/nori_model.py
 !/api/nori_picture.py
 !/api/nori_usage.py

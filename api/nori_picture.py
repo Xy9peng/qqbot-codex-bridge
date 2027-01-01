@@ -120,6 +120,18 @@ if max(picture.get_width(),picture.get_height())>limit:
 canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB,False,8,picture.get_width(),picture.get_height())
 canvas.fill(0xffffffff)
 picture.composite(canvas,0,0,canvas.get_width(),canvas.get_height(),0,0,1,1,GdkPixbuf.InterpType.NEAREST,255)
+if sys.argv[1:]==['gradient']:
+    tile = canvas.scale_simple(9,8,GdkPixbuf.InterpType.BILINEAR)
+    buf = tile.get_pixels()
+    diffs = []
+    for y in range(8):
+        offset = tile.get_rowstride()*y
+        row = [sum(buf[i:i+3]) for i in range(offset,offset+27,3)]
+        diffs.extend(b-a for a,b in zip(row,row[1:]))
+    code = sum(1<<k for k,d in enumerate(diffs) if d>0)
+    if sum(abs(d)>24 for d in diffs)>=16 and 8<=bin(code).count('1')<=56:
+        sys.stdout.write(format(code,'016x'))
+    sys.exit()
 ok, encoded = canvas.save_to_bufferv('jpeg',['quality'],['88'])
 # 2026/12/30 16:03:00  Maintainers  仅对超出 QQ 点图预算的公开作品缩放，每次从原画布取样。
 if sys.argv[1:] == ['art']:

@@ -36,8 +36,59 @@ def command(text):
     return 'query' if QUERY.fullmatch(s) or re.fullmatch(r'(?:openai)?api还?(?:剩下?|有)多少了?',s) else ''
 
 
+IMAGE_MODEL = 'gpt-image-2.5-flare'
+
+
+def budget():
+    if os.getenv('NORI_IMAGE_MODEL')!=IMAGE_MODEL or os.getenv('NORI_IMAGE_PRICE')!='flare-standard-5-8-30':
+        raise ValueError()
+    limit = os.getenv('NORI_IMAGE_DAILY_LIMIT','')
+    amounts = [os.getenv('NORI_IMAGE_'+k+'_USD','') for k in ('DAILY','RESERVE')]
+    if not re.fullmatch('(?:[1-9]|1[0-9]|20)',limit) or not all(re.fullmatch(r'\d{1,3}(?:\.\d{1,4})?',a) for a in amounts):
+        raise ValueError()
+    cap,hold = (int(Decimal(a)*USD) for a in amounts)
+    if not 0<hold<=cap:
+        raise ValueError()
+    return int(limit),cap,hold
+
+
+def hold(kind):
+    """在共享账本锁内写入尝试次数和生图待确认标志。进程异常退出后不自动补单。"""
+    today = dt.datetime.now(BEIJING).date().isoformat()
+    path,b = load(today)
+    if kind=='puzzle':
+        if b.get('puzzle',0)>=60:
+            raise ValueError()
+    elif kind=='image':
+        count,cap,amount = budget()
+        if (b.get('image',0)>=count or b.get('image_cost',0)+amount>cap or b.get('image_pending')
+                or b['missing'] or b.get('exhausted') or b.get('expires','')<=today
+                or b.get('balance',0)-b['cost']<amount):
+            raise ValueError()
+        b['image_pending'] = True
+    else:
+        raise ValueError()
+    b[kind] = b.get(kind,0)+1
+    save(path,b)
+
+
+def image_cost(result):
+    u = result['usage']
+    breakdown = u['input_tokens_details']
+    x,y,z = breakdown['text_tokens'],breakdown['image_tokens'],u['output_tokens']
+    parts = u.get('output_tokens_details',{'image_tokens':z})
+    if (any(type(k)!=int or k<0 for k in (x,y,z,u['input_tokens'],u['total_tokens']))
+            or x+y!=u['input_tokens'] or z==0 or x+y+z!=u['total_tokens']
+            or breakdown.get('cached_tokens') or parts.get('text_tokens',0)!=0 or parts.get('image_tokens')!=z
+            or result.get('service_tier') not in (None,'standard','default')):
+        raise ValueError()
+    return 5000*x+8000*y+30000*z,x+y+z,0
+
+
 def estimate(model, result):
     """按 model 与 result 返回纳美元、总 token 和搜索次数，未知价格或无效用量拒绝计价。"""
+    if model==IMAGE_MODEL:
+        return image_cost(result)
     inp, hit, out = RATES[model]
     usage = result['usage']
     details = usage.get('input_tokens_details') or {}
@@ -62,7 +113,7 @@ def load(day):
     path = Path(os.environ['NORI_PREFS'])/'usage.json'
     book = json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(cost=0,missing=0)
     if book.get('day')!=day:
-        book.update(day=day,today=0,calls=0,tokens=0,searches=0,unknown=0)
+        book.update(day=day,puzzle=0,image=0,image_cost=0,today=0,calls=0,tokens=0,searches=0,unknown=0)
     return path,book
 
 
@@ -82,6 +133,8 @@ def record(model, result):
         b['exhausted'] = dt.datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M')
         save(path,b)
         return
+    if model==IMAGE_MODEL:
+        b['image_pending'] = False
     b['calls'] += 1
     try:
         cost,tokens,searches = estimate(model,result)
@@ -89,6 +142,8 @@ def record(model, result):
         b['missing'] += 1
         b['unknown'] += 1
     else:
+        if model==IMAGE_MODEL:
+            b['image_cost'] = b.get('image_cost',0)+cost
         b['today'] += cost
         b['cost'] += cost
         b['tokens'] += tokens
@@ -96,19 +151,19 @@ def record(model, result):
     save(path,b)
 
 
-def reply(request, private):
-    """核对 request 角色及 private 来源，返回额度说明。只有主人私聊校准可写入余额。"""
+def reply(request, private, *, calibrate=False):
+    """核对 request 角色及 private 来源，返回额度说明。只有已验证的校准入口可以修改金额。"""
     cmd = command(request['text'])
     if not cmd:
         return None
-    if request.get('level')!=3:
-        return '仅主人可以查询 API 额度。'
+    if not private or request.get('level') not in (2,3):
+        return '仅主人或有效管理员可在私聊查询额度，群内不显示金额。'
+    if cmd!='query' and (request['level']!=3 or not calibrate):
+        return '仅主人在官方私聊中可校准额度。'
     now = dt.datetime.now(BEIJING)
     today = now.date().isoformat()
     path,b = load(today)
     if cmd!='query':
-        if not private:
-            return '群聊不能校准。'+TIP
         match = re.fullmatch(r'校准\s*(?:api\s*)?(?:余额|额度)\s+(?:us)?\$?([0-9]{1,7}(?:\.[0-9]{1,4})?)\s+([0-9]{4}-[0-9]{2}-[0-9]{2})',cmd)
         try:
             if not match or dt.date.fromisoformat(match[2])<=now.date():
@@ -116,10 +171,12 @@ def reply(request, private):
         except ValueError:
             return '未修改，请填写非负金额和未来的有效日期。'+TIP
         b.update(balance=int(Decimal(match[1])*USD),expires=match[2],stamp=now.strftime('%Y-%m-%d %H:%M'),
-                 cost=0,missing=0,exhausted=None)
+                 cost=0,missing=0,exhausted=None,image_pending=False)
         save(path,b)
     lines = []
-    if b.get('exhausted'):
+    if b.get('image_pending'):
+        lines.append('生图结果待核对，暂停余额估算。')
+    elif b.get('exhausted'):
         lines.append(b['exhausted']+' OpenAI 返回额度用尽，请核对官网并重新校准。')
     elif 'balance' not in b:
         lines.append('API 赠送额度尚未校准。')
@@ -135,6 +192,6 @@ def reply(request, private):
     lines.append('今日已记录 {} 次，{} tokens，搜索 {} 次，估算 {:.4f} 美元{}'.format(
         b['calls'],b['tokens'],b['searches'],b['today']/USD,'（部分明细缺失）' if b['unknown'] else ''))
     lines.append('仅计 Nori，实际余额以 OpenAI 官网为准。')
-    if private:
+    if request.get('level')==3 and calibrate:
         lines.extend([TIP,'https://platform.openai.com/settings/organization/billing/credit-grants'])
     return '\n'.join(lines)

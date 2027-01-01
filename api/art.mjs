@@ -10,11 +10,11 @@ export async function artQuery(actor,msg,key,request) {
     for (const [id,row] of last) if (row.until<=now) last.delete(id);
     const text=actor.text.trim();
     const repeat=/^(同角色)?(再来|换|再发|再找|下)(一?张|一?幅|一个|个|图)(同角色的|角色的|图)?(吧|呀)?[。！!？?]?$/.test(text);
-    if (!repeat && !/图|立绘|插画|原画|壁纸|写真|照片|实拍|人像|馆藏|穿搭|泳装|比基尼|(?:发|要|来|找|给|看|求|换|搜|整)一?[张幅]/iu.test(text)) return null;
+    if (!repeat && !/生成|绘制|画|创作|图|立绘|插画|原画|壁纸|写真|照片|实拍|人像|馆藏|穿搭|泳装|比基尼|(?:发|要|来|找|给|看|求|换|搜|整)一?[张幅]/iu.test(text)) return null;
     const query=repeat ? last.get(key)?.text : text;
     if (!query) return '上次的点图条件已过期，请补充作品或角色';
     const reply=await request(actor,'art',query,true);
-    if (reply?.art && query.length<=100) {
+    if (reply?.art && !reply.generated && query.length<=100) {
         if (last.size>=128) last.delete(last.keys().next().value);
         last.set(key,{text:query,until:now+600000});
     } else if (!repeat && reply) last.delete(key);
@@ -32,7 +32,7 @@ export async function deliverArt(bot,target,answer,confirm) {
         if (typeof answer.art==='string' && /^\/9j\/[A-Za-z0-9+/=]{16,390000}$/.test(answer.art)) {
             const result=await bot.sendImage(target,{buffer:Buffer.from(answer.art,'base64')});
             const id=result?.message?.id;
-            accepted=typeof id==='string' && id.trim().length>0 && id!=='0';
+            accepted=typeof id==='string' && id.trim().length>0 && id.trim()!=='0';
             reason='QQ 未返回图片消息编号，无法确认是否送达';
         }
     } catch {

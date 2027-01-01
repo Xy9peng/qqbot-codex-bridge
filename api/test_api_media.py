@@ -497,7 +497,7 @@ class LiveSearchTest(unittest.TestCase):
         self.assertFalse(media.PENDING)
 
     def test_mismatch_and_unavailable(self):
-        self.gallery.side_effect = [self.page(self.work('11')),self.page(),self.page()]
+        self.gallery.side_effect = [self.page(self.work('11'))]+[self.page()]*3
         with patch.object(model,'openai_reply',side_effect=[('NO SUBJECT',None),('没有找到符合条件的作品',None)]):
             self.assertIn('人物',self.invoke()['paragraph'])
         self.gallery.side_effect = TimeoutError()
@@ -531,7 +531,7 @@ class LiveSearchTest(unittest.TestCase):
         from urllib.parse import unquote
         conn = self.responses(self.output('核实名【Tifa Lockhart】','https://studio.example/hero'),
                               self.output('YES')[1:])
-        self.gallery.side_effect = [self.page()]*3+[self.page(self.work('11'))]
+        self.gallery.side_effect = [self.page()]*4+[self.page(self.work('11'))]
         self.assertIn('art',self.invoke())
         self.assertIn('Tifa Lockhart',unquote(self.gallery.call_args.args[1]))
         search,review = [json.loads(c.args[2]) for c in conn.request.call_args_list]
@@ -547,7 +547,7 @@ class LiveSearchTest(unittest.TestCase):
 
     def test_web_original(self):
         self.responses(self.output('已核实','https://www.pixiv.net/artworks/11'),self.output('YES')[1:])
-        self.gallery.side_effect = [self.page()]*3+[dict(body=self.work('11'))]
+        self.gallery.side_effect = [self.page()]*4+[dict(body=self.work('11'))]
         self.assertIn('art',self.invoke())
         self.assertIn('/ajax/illust/11?',self.gallery.call_args.args[1])
         self.frame.assert_called_once_with(self.work('11')['url'],public_art=True)
@@ -569,7 +569,7 @@ class LiveSearchTest(unittest.TestCase):
         data.append(dict(type='message',content=[dict(type='refusal')]))
         self.responses(data)
         self.assertIn('平台',self.invoke()['paragraph'])
-        self.assertEqual(self.gallery.call_count,3)
+        self.assertEqual(self.gallery.call_count,4)
         self.frame.assert_not_called()
 
     def test_game_terms(self):
@@ -579,8 +579,9 @@ class LiveSearchTest(unittest.TestCase):
             self.assertIn('立ち絵',unquote(self.gallery.call_args_list[0].args[1]))
             self.assertIn('明日方舟：终末地',unquote(self.gallery.call_args_list[1].args[1]))
             for text,term in [('普通灵狐者插画','穿越火线 灵狐者'),('搜图 星铁卡芙卡','崩坏星穹铁道 卡芙卡')]:
+                self.gallery.reset_mock()
                 self.invoke(text=text)
-                self.assertIn(term,unquote(self.gallery.call_args.args[1]))
+                self.assertIn(term,unquote(self.gallery.call_args_list[0].args[1]))
 
     def test_no_alternate_on_refusal(self):
         self.network.side_effect = None
@@ -649,5 +650,5 @@ class LiveSearchTest(unittest.TestCase):
             self.assertFalse(self.invoke(op='art_receipt',ticket=second['art_ticket'],accepted=False))
             self.assertNotIn('art',self.invoke())
         self.assertEqual(self.frame.call_count,2)
-        self.assertEqual(self.gallery.call_count,5)
+        self.assertEqual(self.gallery.call_count,6)
         self.assertIn('pix:23',media.art_history(self.scope))
