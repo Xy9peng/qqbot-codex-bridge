@@ -2,6 +2,8 @@
 import datetime as dt
 import json
 import os
+import secrets
+import time
 import re
 import unicodedata
 from decimal import Decimal
@@ -39,11 +41,50 @@ def command(text):
 IMAGE_MODEL = 'gpt-image-2.5-flare'
 
 
+def alerts():
+    return (os.getenv('NORI_IMAGE_NOTICE_USD')=='5'
+            and os.getenv('NORI_IMAGE_PRICE')=='flare-standard-5-8-30'
+            and os.getenv('NORI_IMAGE_MODEL')==IMAGE_MODEL)
+
+
+def threshold(action,token):
+    # 调用方持有 FILES_LOCK。先落盘再交给网关，重启或回执不明时保留原票据。
+    if not alerts() or not os.getenv('NORI_PREFS'):
+        return None
+    try:
+        budget()
+    except ValueError:
+        return None
+    path,book = load(dt.datetime.now(BEIJING).date().isoformat())
+    due = book.get('notified_usd',0)+5
+    if action=='take':
+        if (book.get('image_total',0)<due*USD or book.get('alert_id')
+                or book.get('retry_at',0)>time.time()):
+            return None
+        book['alert_id'] = secrets.token_hex(16)
+        save(path,book)
+        return dict(amount=due,token=book['alert_id'])
+    if not token or token!=book.get('alert_id') or action not in ('sent','rejected'):
+        return False
+    del book['alert_id']
+    if action=='sent':
+        book['notified_usd'] = due
+        book.pop('retry_at',None)
+    else:
+        book['retry_at'] = int(time.time())+300
+    save(path,book)
+    return True
+
+
 def budget():
     if os.getenv('NORI_IMAGE_MODEL')!=IMAGE_MODEL or os.getenv('NORI_IMAGE_PRICE')!='flare-standard-5-8-30':
         raise ValueError()
     limit = os.getenv('NORI_IMAGE_DAILY_LIMIT','')
     amounts = [os.getenv('NORI_IMAGE_'+k+'_USD','') for k in ('DAILY','RESERVE')]
+    if os.getenv('NORI_IMAGE_NOTICE_USD'):
+        if not alerts() or limit or any(amounts):
+            raise ValueError()
+        return None
     if not re.fullmatch('(?:[1-9]|1[0-9]|20)',limit) or not all(re.fullmatch(r'\d{1,3}(?:\.\d{1,4})?',a) for a in amounts):
         raise ValueError()
     cap,hold = (int(Decimal(a)*USD) for a in amounts)
@@ -60,11 +101,14 @@ def hold(kind):
         if b.get('puzzle',0)>=60:
             raise ValueError()
     elif kind=='image':
-        count,cap,amount = budget()
-        if (b.get('image',0)>=count or b.get('image_cost',0)+amount>cap or b.get('image_pending')
-                or b['missing'] or b.get('exhausted') or b.get('expires','')<=today
-                or b.get('balance',0)-b['cost']<amount):
+        limits = budget()
+        if b.get('image_pending') or b.get('exhausted'):
             raise ValueError()
+        if limits is not None:
+            count,cap,amount = limits
+            if (b.get('image',0)>=count or b.get('image_cost',0)+amount>cap
+                    or b['missing'] or b.get('expires','')<=today or b.get('balance',0)-b['cost']<amount):
+                raise ValueError()
         b['image_pending'] = True
     else:
         raise ValueError()
@@ -141,8 +185,11 @@ def record(model, result):
     except (KeyError,TypeError,ValueError,AttributeError):
         b['missing'] += 1
         b['unknown'] += 1
+        if model==IMAGE_MODEL:
+            b['image_unknown'] = b.get('image_unknown',0)+1
     else:
         if model==IMAGE_MODEL:
+            b['image_total'] = b.get('image_total',0)+cost
             b['image_cost'] = b.get('image_cost',0)+cost
         b['today'] += cost
         b['cost'] += cost
@@ -174,6 +221,13 @@ def reply(request, private, *, calibrate=False):
                  cost=0,missing=0,exhausted=None,image_pending=False)
         save(path,b)
     lines = []
+    if request.get('level')==3 and alerts():
+        lines.append('生图累计估算 {:.5f} 美元，下一档 {} 美元。'.format(
+            b.get('image_total',0)/USD,b.get('notified_usd',0)+5))
+        if b.get('image_unknown'):
+            lines.append('另有 {} 次生图缺少明细，未计入累计。'.format(b['image_unknown']))
+        if b.get('alert_id'):
+            lines.append('费用提醒回执待核对，未重复发送。')
     if b.get('image_pending'):
         lines.append('生图结果待核对，暂停余额估算。')
     elif b.get('exhausted'):

@@ -78,6 +78,10 @@ def health():
     return ''
 
 
+def mode():
+    return '每累计 5 美元提醒，不设每日生图上限' if usage.alerts() else '每日生图预算模式'
+
+
 def make(text,scope,review,lock):
     prompt = chat.creation(text)
     if prompt is None:
@@ -110,7 +114,7 @@ def make(text,scope,review,lock):
             try:
                 usage.hold('image')
             except (ValueError,KeyError,OSError):
-                return dict(paragraph='生图次数或预算不足，或账本待校准，未提交生成')
+                return dict(paragraph='账本待核对、额度用尽或已达配置上限，未提交生图')
         result = {}
         try:
             result = api('images/generations',request,105)

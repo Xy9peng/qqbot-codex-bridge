@@ -152,7 +152,8 @@ async function route(actor, msg) {
         const answer = await request(actor,'setting',text,direct);
         if (answer!==null) return answer;
     }
-    const art = await artQuery(actor,msg,key,request);
+    const art = await artQuery(actor,msg,key,(who,op,...rest)=>
+        progress(request(who,op,...rest),target,'图片请求仍在处理中，核验通过后再发送。'));
     if (art) return art;
     if (text==='时间') return '北京时间 '+new Date(Date.now()+28800000).toISOString().slice(0,19).replace('T',' ');
     // 2026/12/30 14:41:00  Maintainers  官号共用后端私聊表格和语义解析，未命中时按原角色分流。
@@ -220,6 +221,58 @@ async function route(actor, msg) {
 // 同一群、同一成员的短消息可拼接。只用被平台实际投递的消息，普通群消息不能触发管理操作。
 const windows = new Map();
 const games = new Map();
+const hosts = new Map();
+const drawing = new Map();
+const history = new Map();
+const title = /你画我猜|你画大家猜|画图猜词/;
+const status = /^(?:怎么|为什么|快点|请|你)?还?(?:没出题|没图|没画好|没开始|没发图|图呢|题呢|画好|画完|出题|画得怎么样|猜图进度)(?:了|吗|没有|了吗|啊|呀|呢)?[？?！!。]*$/;
+const adjust = /主题|难度|简单|普通|困难|不限/;
+
+async function progress(work,target,body) {
+    const timer=setTimeout(()=>bot.sendText(target,body).catch(()=>{}),3000);
+    try { return await work; }
+    finally { clearTimeout(timer); }
+}
+
+// 回看只保留本群内主动发给机器人的普通问题。游戏只记录类别，不能重放原命令。
+function remember(actor,key,start,save) {
+    const {room,text}=actor;
+    const rows=(history.get(room)||[]).filter(x=>start-x.time<600000);
+    const match=save && !actor.gameOnly && /回看|查看|回顾|回复我|回答我|总结|说过|说了/.test(text) &&
+        /(?:最近|前面|上面|刚才|之前|近)\s*(\d{1,3}|十|几)?\s*条?(?:消息|发言|对话|聊天|记录|我)/.exec(text);
+    if (match) {
+        const n=Math.max(1,Math.min(20,Number(match[1])||10));
+        return rows.slice(-n).filter(x=>x.key===key && x.body).slice(-4).map(x=>x.body);
+    }
+    if (save && text==='清空对话') {
+        mark(history,room,rows.filter(x=>x.key!==key));
+        return;
+    }
+    const body=!save || text.length>300?'':title.test(text) || gameCmd.test(text) ||
+        (hosts.get(room)?.until>start && (status.test(text) || adjust.test(text)))?'猜图':
+        actor.level===3 && !command.test(text) && !/验证码|密码|密钥|账号|https?:\/\/|\d{7}/.test(text)?text:'';
+    mark(history,room,[...rows.slice(-19),{key,time:start,body}]);
+}
+
+export async function notifyOwner() {
+    if (!ownerOpenId || !ownerOpenId.trim() || db.prepare('SELECT uid FROM owners WHERE app=?').get(appId)?.uid!==ownerOpenId) return;
+    const actor={room:'',uid:ownerOpenId,level:3};
+    const notice=(action,token)=>request(actor,'alert','',false,false,'',{action,token});
+    const item=await notice('take');
+    if (!Number.isSafeInteger(item?.amount) || item.amount<=0 || item.amount%5 ||
+        typeof item.token!=='string' || !/^[a-f0-9]{32}$/.test(item.token)) return;
+    let reply;
+    try {
+        reply=await bot.sendText({scope:'c2c',targetId:ownerOpenId},
+            '生图累计估算已达 '+item.amount+' 美元，仅统计明细完整的生图请求，不含核图。请以官方账单为准。');
+    } catch (err) {
+        if (Number.isInteger(err?.bizCode) && err.bizCode>0) await notice('rejected',item.token);
+        return;
+    }
+    const id=reply?.message?.id;
+    if (typeof id==='string' && id.trim() && id.trim()!=='0') await notice('sent',item.token);
+}
+
 const themes = new Map();
 const gameCmd = /^(?:(?:开始|玩|来一局)?(?:你画我猜|画图猜词|你画大家猜).*|下一题|再来一局|再来一题|结束猜图|结束你画我猜|猜图积分|我的猜图积分|你画我猜积分)[。！!]?$/u;
 const attempt = /^(?:(?:我猜是?|答案是?|抢答|是不是|猜一下)[:： ]*)?[\u4e00-\u9fff]{1,8}[？?！!。]*$/u;
@@ -239,13 +292,21 @@ async function play(actor,msg,key,live) {
     const target=msg.replyTarget;
     const tag=text.match(/动物|植物|水果|美食|日用品|交通|自然|建筑|乐器|运动/)?.[0];
     if (!gameOnly && tag && !gameCmd.test(text)) mark(themes,room,{tag,until:Date.now()+120000});
-    if (!(gameCmd.test(text) && !gameOnly) &&
+    const host=drawing.get(room) || hosts.get(room);
+    const follow=host?.until>Date.now() && (status.test(text) || (host.key===key && adjust.test(text)));
+    const opening=!gameOnly && (title.test(text) || gameCmd.test(text));
+    if (!opening && !follow &&
         !(live && attempt.test(text) && (!command.test(text) || /^(抢答|我猜|答案)/.test(text)))) return false;
     const context=themes.get(room);
     const category=context?.until>Date.now()?context.tag:'';
-    const result=await request(actor,'round',text,!gameOnly,false,'',{category});
+    const starting=opening && !live && !drawing.has(room) && !/结束|积分|进度/.test(text);
+    if (starting) mark(drawing,room,{key,until:Date.now()+35000});
+    const work=request(actor,'round',text,!gameOnly,false,'',{category})
+        .finally(()=>{ if (starting) drawing.delete(room); });
+    const result=await (opening?progress(work,target,'正在等待出题结果，题图受理后开始计时。'):work);
     if (!result) return gameOnly;
     if (result.closed) games.delete(room);
+    if (result.closed && text.startsWith('结束')) hosts.delete(room);
     if (result.note) await bot.sendText(target,result.note);
     if (!result.sketch) return true;
     if (typeof result.ticket!=='string' || !/^[\da-f]{32}$/.test(result.ticket)) return true;
@@ -258,7 +319,10 @@ async function play(actor,msg,key,live) {
         }
     } catch { /* 没有成功回执时不重发。 */ }
     const ready=await request(actor,'round_ack','',false,false,'',{ticket:result.ticket,accepted}).catch(()=>false);
-    if (accepted && ready===true) mark(games,room,Date.now()+90000);
+    if (accepted && ready===true) {
+        mark(games,room,Date.now()+90000);
+        mark(hosts,room,{key,until:Date.now()+120000});
+    }
     await bot.sendText(target,accepted && ready===true?'本群 90 秒抢答，直接说答案或发「抢答 答案」':'本轮未确认开启，请稍后再试。');
     return true;
 }
@@ -266,7 +330,7 @@ async function play(actor,msg,key,live) {
 async function receive(msg) {
     const start = Date.now();
     const live=(games.get(msg.groupOpenid)||0)>start;
-    const actor=acl.identify(msg,live || windows.size>0);
+    const actor=acl.identify(msg,true);
     if (!actor) return;
     const target = msg.replyTarget;
     if ((!actor.room && target.targetId!==actor.uid) || msg.senderId!==actor.uid) return;
@@ -275,6 +339,11 @@ async function receive(msg) {
     db.prepare('DELETE FROM seen WHERE stamp<?').run(start-86400000);
     if (!dedupe.run(eventKey,start).changes) return;
     if (!ownerOpenId && actor.gameOnly) return;
+    const solo=plain(msg) && !actor.mentions.some(m=>!m.is_you);
+    if (actor.room && !solo) {
+        remember(actor,key,start,false);
+        for (const window of windows.values()) if (window.room===actor.room) window.until=0;
+    }
     if (actor.room && msg.refMsgIdx) return;
     if (actor.room && msg.rawEventType==='GROUP_MESSAGE_CREATE' && !actor.gameOnly &&
         !actor.mentions.some(m=>m.is_you===true) && /^(?:说的|说得|刚才说|好像在|又在|是个|的|(?:刚刚|最近|已经)?(?:更新了|升级了|被人|在群里))/.test(actor.text)) return;
@@ -285,14 +354,32 @@ async function receive(msg) {
             if (other.room===actor.room && session!==key) other.until=0;
     }
     const batch=windows.get(key);
+    const addressed=!actor.gameOnly || (batch && batch.until>start && !aside.test(actor.text) && !command.test(actor.text));
+    const rows=ownerOpenId && actor.room && solo && remember(actor,key,start,Boolean(addressed));
+    if (rows) {
+        let answer='没有找到你在本群直接问我的问题，请重发。';
+        if (rows.at(-1)==='猜图') {
+            const state=await request(actor,'round','猜图进度',true);
+            answer='你之前提到了猜图。'+(state?.note||'暂时无法核实进度。');
+        } else if (actor.level===3 && rows.length) {
+            if (active.has(key) || active.size>=4) return;
+            active.add(key);
+            try {
+                const result=await request(actor,'recall',rows.filter(x=>x!=='猜图'));
+                answer=typeof result==='string'?result.slice(0,1100):'暂时无法回看。';
+            } finally { active.delete(key); }
+        }
+        await bot.sendText(target,answer);
+        return;
+    }
     const merge=actor.room && actor.level===3 && plain(msg) && !actor.mentions.some(m=>!m.is_you) &&
-        !command.test(actor.text) && !gameCmd.test(actor.text) && !aside.test(actor.text) &&
+        !command.test(actor.text) && !gameCmd.test(actor.text) && !title.test(actor.text) && !aside.test(actor.text) &&
         !live && actor.text.length>0 && actor.text.length<=600;
     if (batch && merge && batch.lines.length<6 && batch.until>start) {
         batch.lines.push(actor.text);
         return;
     }
-    if (ownerOpenId && actor.room && (live || gameCmd.test(actor.text) || /动物|植物|水果|美食|日用品|交通|自然|建筑|乐器|运动/.test(actor.text))) {
+    if (ownerOpenId && actor.room && (live || drawing.has(actor.room) || hosts.get(actor.room)?.until>start || title.test(actor.text) || gameCmd.test(actor.text) || /动物|植物|水果|美食|日用品|交通|自然|建筑|乐器|运动/.test(actor.text))) {
         try { if (await play(actor,msg,key,live)) return; }
         catch { if (!actor.gameOnly) await bot.sendText(target,'猜图服务未确认，未重试。'); return; }
     }
@@ -305,9 +392,9 @@ async function receive(msg) {
     active.add(key);
     try {
         if (merge) {
-            const group={room:actor.room,lines:[actor.text],until:start+900};
+            const group={room:actor.room,lines:[actor.text],until:start+600};
             windows.set(key,group);
-            try { await new Promise(done=>setTimeout(done,900)); }
+            try { await new Promise(done=>setTimeout(done,600)); }
             finally { windows.delete(key); }
             if (group.lines.length>1) actor.text=group.lines.join('\n');
         }
@@ -345,7 +432,12 @@ async function receive(msg) {
     }
 }
 
-bot.on('ready',()=>console.log('qq: ready'));
+let noticeTimer;
+bot.on('ready',()=>{
+    console.log('qq: ready');
+    if (ownerOpenId && !noticeTimer)
+        noticeTimer=setInterval(()=>notifyOwner().catch(()=>console.log('qq: expense check unavailable')),30000).unref();
+});
 bot.on('error',error=>console.log('qq: gateway error',Number(error?.bizCode)||0));
 bot.on('message',(_,msg)=>receive(msg).catch(error=>console.log('qq: delivery failed',Number(error.bizCode)||0)));
 try { await bot.start(); }

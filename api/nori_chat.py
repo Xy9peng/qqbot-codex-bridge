@@ -352,7 +352,7 @@ def preference(text):
     s = text.strip()
     if len(s)>4000 or '\n' in s or '\r' in s:
         return
-    s = re.sub(r'^(?:/|[Aa][Ll][Aa][Yy][Aa][ ，,：:]*)?(?:麻烦你?|请你?|劳烦你?)?\s*(?:帮我|给我|帮忙)?\s*','',s)
+    s = re.sub(r'^(?:/|[Nn][Oo][Rr][Ii][ ，,：:]*)?(?:麻烦你?|请你?|劳烦你?)?\s*(?:帮我|给我|帮忙)?\s*','',s)
     score = score_command(s)
     if score:
         return score

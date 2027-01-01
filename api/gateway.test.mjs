@@ -7,14 +7,20 @@ import assert from 'node:assert/strict';
 const operations=[],out=[];
 const owner='sample-owner';
 const ticket='d'.repeat(32);
-let handler,db,sequence=0,confirmed=true;
+let handler,db,sequence=0,confirmed=true,notifyOwner,receipt,slow=false;
+const destinations=[];
 class Store extends DatabaseSync {
     constructor() { super(':memory:'); db=this; }
 }
 class LocalBot {
     on(event,start) { if (event==='message') handler=start; }
     async start() {}
-    async sendText(target,text) { out.push(text); }
+    async sendText(target,text) {
+        out.push(text);
+        destinations.push(target);
+        if (receipt instanceof Error) throw receipt;
+        return receipt;
+    }
     async sendImage(target,media) {
         out.push(media.buffer[0]===137?'sketch':'jpeg');
         return confirmed?{message:{id:'msg'}}:{message:{id:'0'}};
@@ -25,11 +31,15 @@ function answer(req) {
     operations.push(req);
     switch(req.op) {
     case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
+    case 'alert': return req.action==='take'?{amount:5,token:ticket}:true;
+    case 'recall': return '回看回答';
     case 'chat': return '回复';
     case 'round_ack':
     case 'art_receipt': return req.accepted;
     case 'round':
-        if (req.text==='你画我猜') return {sketch:'iVBORw0KGgo'+'A'.repeat(29),ticket};
+        if (req.text==='猜图进度' || req.text==='图呢？') return {note:'题图已受理'};
+        if (req.text==='不限，简单') return {note:'下一题按不限、简单'};
+        if (req.text.includes('你画我猜')) return {sketch:'iVBORw0KGgo'+'A'.repeat(29),ticket};
         if (req.text==='圆盘') return {closed:true,note:'命中'};
         return null;
     case 'art': return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,paragraph:'生成说明'};
@@ -39,7 +49,10 @@ function answer(req) {
 function connect() {
     let result;
     return {setTimeout(){},setEncoding(){},destroy(){},write(s){result=answer(JSON.parse(s));},
-            async *[Symbol.asyncIterator](){yield JSON.stringify(result);}};
+            async *[Symbol.asyncIterator](){
+                if (slow && result?.art) await new Promise(done=>setTimeout(done,3200));
+                yield JSON.stringify(result);
+            }};
 }
 globalThis.fixture={LocalBot,Store,connect,config:{appId:'demo',appSecret:'test',ownerOpenId:owner}};
 const mocks=new Map([
@@ -52,7 +65,7 @@ const hook=registerHooks({resolve(id,ctx,next){
     if (!ctx.parentURL?.endsWith('/nori-api-bot.mjs') || !mocks.has(id)) return next(id,ctx);
     return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(mocks.get(id))};
 }});
-try { await import('./nori-api-bot.mjs'); }
+try { ({notifyOwner}=await import('./nori-api-bot.mjs')); }
 finally { hook.deregister(); delete globalThis.fixture; }
 
 function emit(content,author=owner,room='',at=true,extra={}) {
@@ -114,4 +127,57 @@ test('短句按同一发言人合并，提及、引用和第三人称不续接',
     await emit('同意','speaker','g',false,{refMsgIdx:'other'});
     await first;
     assert.deepEqual(operations.map(x=>[x.op,x.text]),[['chat','请评价这个提议\n需要考虑时间']]);
+});
+
+test('自然开局、发起人选题和群成员查询进度',async()=>{
+    reset();
+    await emit('一起玩你画我猜吧，你来画','host','r2');
+    await emit('不限，简单','guest','r2',false);
+    assert.equal(operations.length,2);
+    await emit('不限，简单','host','r2',false);
+    assert.match(out.at(-1),/下一题按/);
+    await emit('图呢？','guest','r2',false);
+    assert.match(out.at(-1),/受理/);
+    await emit('回看最近十条消息','host','r2');
+    assert.match(out.at(-1),/猜图.*受理/);
+});
+test('回看只处理当前群、当前发言者的文字，不重放指令',async()=>{
+    reset();
+    db.exec("INSERT INTO links VALUES('demo','r3','writer','sample-owner')");
+    await emit('新手选什么铅笔','writer','r3');
+    await emit('回看最近十条消息','reader','r3');
+    assert.match(out.at(-1),/没有找到/);
+    await emit('回看最近十条消息','writer','r4');
+    assert.match(out.at(-1),/没有找到/);
+    await emit('请帮我回答','reader','r3',false,{mentions:[{is_you:false}]});
+    await emit('查看最近10条消息','writer','r3');
+    assert.equal(out.at(-1),'回看回答');
+    assert.deepEqual(operations.at(-1).text,['新手选什么铅笔']);
+    await emit('清空对话','writer','r3');
+    await emit('回看最近十条消息','writer','r3');
+    assert.match(out.at(-1),/没有找到/);
+});
+test('费用只投主人私聊，空回执不确认',async()=>{
+    for (const [result,actions] of [[undefined,['take']],[{message:{id:'0'}},['take']],
+        [new Error('timeout'),['take']],[Object.assign(new Error(),{bizCode:1}),['take','rejected']],
+        [{message:{id:'valid'}},['take','sent']]]) {
+        reset();
+        receipt=result;
+        await notifyOwner();
+        assert.deepEqual(operations.map(x=>x.action),actions);
+        assert.deepEqual(destinations.at(-1),{scope:'c2c',targetId:owner});
+        assert.equal(out.length,1);
+        assert.match(out[0],/5 美元/);
+    }
+    receipt=undefined;
+});
+test('慢图片先提示一次，原请求只提交一次',async()=>{
+    reset();
+    slow=true;
+    try { await emit('帮我画一张横版水彩山景'); }
+    finally { slow=false; }
+    assert.equal(out.length,3);
+    assert.match(out[0],/处理中/);
+    assert.equal(out[1],'jpeg');
+    assert.deepEqual(operations.map(x=>x.op),['art','art_receipt']);
 });

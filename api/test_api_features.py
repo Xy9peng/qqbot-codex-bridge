@@ -218,3 +218,97 @@ class Features(unittest.TestCase):
         self.assertNotEqual(model.grounded(answer,[dict(type='web_search_call',status='failed')]),answer)
         self.assertEqual(model.grounded(answer,[dict(type='web_search_call',status='completed')]),answer)
         self.assertNotIn('发送成功',model.grounded('我已发送成功',[]))
+
+    def test_natural_round_and_host(self):
+        for words in ['不要玩你画我猜','听说昨天玩你画我猜','你画我猜怎么玩','介绍你画我猜的规则']:
+            self.assertIsNone(self.call(words))
+        self.api.assert_not_called()
+        self.api.side_effect = [dict(status='completed',usage=self.usage,output=[
+            dict(type='message',content=[dict(type='output_text',text=specimen())])])]
+        item = self.call('请陪我们三个人一起玩你画我猜吧，你来出题！')
+        self.assertIn('尚未确认',self.call('图呢？',direct=False)['note'])
+        self.assertTrue(self.call(op='round_ack',ticket=item['ticket'],accepted=True))
+        self.assertIn('受理',self.call('怎么还没图',session='c'*64,direct=False)['note'])
+        self.assertIsNone(self.call('不限，简单',session='c'*64,direct=False))
+        self.assertIsNone(self.call('不限，简单',room='d'*64,direct=False))
+        self.assertIn('下一题按不限、简单',self.call('不限，简单',direct=False)['note'])
+        self.assertTrue(self.call('圆盘',direct=False,session='c'*64)['closed'])
+        self.api.assert_called_once()
+
+    def test_example_name(self):
+        self.assertEqual(chat.preference('Nori 查看配置'),chat.preference('查看配置'))
+        self.assertTrue(chat.preference('Nori 查看配置'))
+
+    def metered(self):
+        os.environ.update(NORI_IMAGE_MODEL=meter.IMAGE_MODEL,NORI_IMAGE_PRICE='flare-standard-5-8-30',
+                          NORI_IMAGE_NOTICE_USD='5')
+
+    def test_meter_mode_is_explicit(self):
+        self.metered()
+        self.assertFalse(create.health())
+        with patch.dict(os.environ,NORI_IMAGE_DAILY_LIMIT='1'):
+            self.assertIn('配置',create.health())
+        with patch.dict(os.environ,NORI_IMAGE_NOTICE_USD='3'):
+            self.assertIn('配置',create.health())
+        for _ in range(23):
+            meter.hold('image')
+            with self.assertRaises(ValueError):
+                meter.hold('image')
+            meter.record(meter.IMAGE_MODEL,dict(usage=self.usage))
+        self.assertEqual(meter.load(self.day)[1]['image'],23)
+        meter.record(meter.IMAGE_MODEL,{})
+        self.assertEqual(meter.load(self.day)[1]['image_unknown'],1)
+        meter.record(meter.IMAGE_MODEL,None)
+        with self.assertRaises(ValueError):
+            meter.hold('image')
+
+    def test_alert_steps_and_receipts(self):
+        self.metered()
+        def alert(action='take',token=''):
+            return self.call('',op='alert',room='',level=3,action=action,token=token)
+        def spend(cents):
+            size = cents*2000-6
+            meter.record(meter.IMAGE_MODEL,dict(usage=dict(input_tokens=size,output_tokens=1,
+                total_tokens=size+1,input_tokens_details=dict(text_tokens=size,image_tokens=0))))
+        spend(499)
+        self.assertFalse(alert())
+        spend(1)
+        item = alert()
+        self.assertEqual(item['amount'],5)
+        self.assertFalse(alert())
+        self.assertFalse(alert('sent','wrong'))
+        self.assertTrue(alert('rejected',item['token']))
+        self.assertFalse(alert())
+        with patch.object(meter.time,'time',return_value=meter.time.time()+301):
+            retry = alert()
+            self.assertNotEqual(retry['token'],item['token'])
+            self.assertTrue(alert('sent',retry['token']))
+            self.assertFalse(alert('sent',retry['token']))
+        spend(1000)
+        path,book = meter.load(self.day)
+        book['day'] = 'previous'
+        meter.save(path,book)
+        meter.reply(dict(text='校准额度 1 2099-01-01',level=3),True,calibrate=True)
+        second = alert()
+        self.assertEqual(second['amount'],10)
+        self.assertTrue(alert('sent',second['token']))
+        self.assertEqual(alert()['amount'],15)
+        self.assertFalse(alert())
+        self.assertIn('回执待核对',meter.reply(dict(text='API余额',level=3),True))
+        self.assertNotIn('下一档',meter.reply(dict(text='API余额',level=2),True))
+
+    def test_history_text_only(self):
+        response=Mock(status=200)
+        response.read.return_value=json.dumps(dict(status='completed',usage=self.usage,output=[
+            dict(type='message',content=[dict(type='output_text',text='建议选细笔。')])])).encode()
+        with patch('http.client.HTTPSConnection') as net:
+            net.return_value.getresponse.return_value=response
+            self.assertIn('重发',self.call(['校准额度 10 2099-01-01'],'recall',level=3))
+            net.assert_not_called()
+            self.assertIn('细笔',self.call(['速写选什么笔'],'recall',level=3))
+            payload=json.loads(net.return_value.request.call_args.args[2])
+            self.assertEqual(payload['tools'],[])
+            self.assertEqual(payload['tool_choice'],'none')
+            self.assertNotIn(self.uid,str(payload))
+            self.assertNotIn(self.room,str(payload))
+            self.assertNotIn('max_tool_calls',payload)
