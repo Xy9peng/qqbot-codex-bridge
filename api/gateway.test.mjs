@@ -30,6 +30,9 @@ class LocalBot {
 function answer(req) {
     operations.push(req);
     switch(req.op) {
+    case 'member_draw':
+        if (req.text.endsWith('变更')) db.exec("INSERT INTO grants(app,room,uid,level,pending) VALUES('demo','test-room','changed',1,0)");
+        return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,search:req.text.endsWith('混入')};
     case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
     case 'alert': return req.action==='take'?{amount:5,token:ticket}:true;
     case 'recall': return '回看回答';
@@ -180,4 +183,53 @@ test('慢图片先提示一次，原请求只提交一次',async()=>{
     assert.match(out[0],/处理中/);
     assert.equal(out[1],'jpeg');
     assert.deepEqual(operations.map(x=>x.op),['art','art_receipt']);
+});
+
+test('群成员只凭平台明确提及生图，不继承搜图和管理权限',async()=>{
+    reset();
+    const who='visitor',room='test-room',body='生图 水彩花园';
+    for (const opts of [{senderId:'other'},{attachments:[{filename:'note.txt'}]},{refMsgIdx:'ref'},
+                        {messageReference:{}},{raw:{message_reference:{}}},{mentions:[{is_you:false}]},
+                        {mentions:[{is_you:true},{is_you:true}]},{raw:{mentions:[{is_you:false}]}},
+                        {msgElements:[{}]},{author:{id:who,isBot:true}}]) {
+        await emit(body,who,room,true,opts);
+    }
+    await emit(body,who,'');
+    await emit('Nori '+body,who,room,false);
+    await emit('搜图 水彩画',who,room);
+    await emit('换一张',who,room);
+    assert.ok(!operations.some(x=>['art','member_draw'].includes(x.op)));
+    assert.ok(!out.includes('jpeg'));
+    reset();
+    const grants=db.prepare('SELECT room,level,pending FROM grants WHERE uid=? ORDER BY room');
+    const before=grants.all(who);
+    const event={replyTarget:{scope:'group',targetId:room,msgId:'same-event'}};
+    await emit(body,who,room,true,event);
+    await emit(body,who,room,true,event);
+    assert.deepEqual(operations.map(x=>x.op),['member_draw','art_receipt']);
+    const [order,ack]=operations;
+    assert.ok(order.direct && !order.full && order.level===0 && ack.accepted);
+    assert.equal(order.session,ack.session);
+    assert.equal(order.room,ack.room);
+    assert.notEqual(order.session,order.room);
+    assert.ok(!JSON.stringify(order).includes(who) && !JSON.stringify(order).includes(room));
+    assert.deepEqual(out,['jpeg','AI 生成图片']);
+    assert.ok(before.every(row=>row.level===0));
+    assert.deepEqual(grants.all(who),before);
+});
+test('授权非管理员仍走独立成员入口，拒绝错来源和处理途中身份变化',async()=>{
+    db.exec("INSERT INTO grants(app,room,uid,level,pending) VALUES('demo','test-room','limited',1,0)");
+    reset();
+    await emit('画一张水彩花园','limited','test-room',false,{mentions:[{is_you:true}]});
+    assert.equal(operations[0].level,1);
+    assert.equal(operations[0].full,false);
+    assert.equal(operations[0].op,'member_draw');
+    assert.equal(operations[1].accepted,true);
+    reset();
+    await emit('生图 风景混入','limited','test-room');
+    assert.ok(!out.includes('jpeg'));
+    reset();
+    await emit('生图 风景变更','changed','test-room');
+    assert.ok(!out.includes('jpeg'));
+    assert.equal(operations.at(-1).accepted,false);
 });

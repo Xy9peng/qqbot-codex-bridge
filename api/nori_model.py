@@ -713,6 +713,8 @@ def handle(state, request, uid, pid):
                 return meter.threshold(request.get('action'),request.get('token'))
         if action=='recall' and room:
             return revisit(request.get('text'),'official-'+room)
+    if action=='member_draw':
+        return create.member_order(request,(source,room,scope),check_frame,FILES_LOCK)
     if action in ('round','round_ack') and room and source in ('qq','group'):
         if (request.get('picture') or request.get('ambient') or not isinstance(request.get('text',''),str)
                 or len(request.get('text',''))>80 or type(request.get('level')) is not int):

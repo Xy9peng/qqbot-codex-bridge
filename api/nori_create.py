@@ -82,8 +82,26 @@ def mode():
     return '每累计 5 美元提醒，不设每日生图上限' if usage.alerts() else '每日生图预算模式'
 
 
-def make(text,scope,review,lock):
-    prompt = chat.creation(text)
+def member_order(req,scope,review,lock):
+    # 只接收网关独立构造的最小请求。群授权与长期角色、付费总开关分别验证。
+    source,room,session = scope
+    allowed = os.getenv('NORI_MEMBER_IMAGE_ROOM','')
+    fields = {'op','room','session','level','text','direct','full','picture','report','scan'}
+    if (source not in ('group','qq') or not usage.alerts()
+            or not re.fullmatch('[a-f0-9]{64}',allowed) or room!=allowed or room==session
+            or not isinstance(session,str) or not re.fullmatch('[a-f0-9]{64}',session)
+            or type(req.get('level')) is not int or req['level'] not in (0,1)
+            or req.get('direct') is not True or req.get('full') is not False
+            or req.get('picture','')!='' or req.get('report',False) is not False
+            or req.get('scan',False) is not False or not fields.issuperset(req)):
+        return dict(paragraph='此群或本条消息未开放成员生图，未提交请求。')
+    return make(req.get('text'),scope,review,lock,member=True)
+
+
+def make(text,scope,review,lock,*,member=False):
+    prompt = chat.member_prompt(text) if member else chat.creation(text)
+    if member and not prompt:
+        return dict(paragraph='请单独 @ 我，发送「生图」和普通画面描述。未提交请求。')
     if prompt is None:
         return None
     if not prompt or len(prompt)>600:
@@ -100,9 +118,15 @@ def make(text,scope,review,lock):
         for item in list(cooldowns):
             if cooldowns[item]<=now:
                 del cooldowns[item]
-        if key in cooldowns or len(cooldowns)>=128:
-            return dict(paragraph='同一会话每分钟最多生成一次')
-        cooldowns[key] = now+60
+        # in_progress 串行保护检查和占位。成员附加限制只影响成员订单。
+        limits = {key:60}
+        if member:
+            limits[scope] = 180
+            limits['all_members'] = 30
+        if len(cooldowns)+len(limits)>128 or any(k in cooldowns for k in limits):
+            return dict(paragraph=('请稍后再试。成员生图间隔为本群 60 秒、本人 180 秒、全局 30 秒。'
+                                   if member else '同一会话每分钟最多生成一次'))
+        cooldowns.update({k:now+seconds for k,seconds in limits.items()})
         verdict = api('moderations',dict(model='omni-moderation-latest',input=prompt),10)
         if verdict['results'][0]['flagged'] is not False:
             return dict(paragraph='描述未通过安全审核，未生成')
@@ -119,7 +143,7 @@ def make(text,scope,review,lock):
         try:
             result = api('images/generations',request,105)
         finally:
-            # 明细缺失时账本会暂停估算和新的生图，不因接口超时再次下单。
+            # 明细缺失时单独记次，不因接口超时再次下单。
             with lock:
                 usage.record(usage.IMAGE_MODEL,result)
         raw = base64.b64decode(result['data'][0]['b64_json'],validate=True)

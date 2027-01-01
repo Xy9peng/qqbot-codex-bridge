@@ -160,6 +160,27 @@ def art_words(text):
     return text
 
 
+def member_prompt(text):
+    # 仅识别独立的新订单，不沿用搜图历史、引用或上一条消息。
+    if not isinstance(text,str) or not 1<=len(text)<=340:
+        return None
+    line = unicodedata.normalize('NFKC',text)
+    if re.search(r'[\x00-\x1f\x7f?<>@\u200b-\u200f\u2028\u2029\ufeff]',line):
+        return None
+    line = line.strip()
+    if not re.match(r'^(?:麻烦|请)?(?:给我|为我|帮我)? *(?:AI生图|生图|(?:画|绘制|生成)一[幅张])',line,re.I):
+        return None
+    compact = re.sub(r'\s+','',line)
+    if re.search(r'取消|先不|暂不|不需要|别画|别生图|别生成|不想|不用画|不要画|不要生成|不要生图|撤回|重试|换一张|'
+                 r'假设|假如|如果|会不会|能不能|行不行|可以不|可不可以|是否|怎么|举例|示例|教程|解释|'
+                 r'引用|转发|聊天记录|原话|命令|执行|链接|网址|网站|隐私|登录|充值|授权|管理员|设置|配置|'
+                 r'余额|额度|预算|费用|成本|花费|扣款|收费|多少钱|是什么|搞错|(?:吗|呢|么|嘛)[!。]*$',compact):
+        return None
+    prompt = creation(line)
+    if prompt and 2<=len(prompt)<=300 and ordinary_request(prompt,'普通非性化插画'):
+        return prompt
+
+
 def creation(text):
     """None 表示非创作消息，空串只返回用法，绝不触发收费请求。"""
     s = unicodedata.normalize('NFKC',text).strip()

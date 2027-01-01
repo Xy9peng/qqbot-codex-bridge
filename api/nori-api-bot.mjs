@@ -49,7 +49,7 @@ async function request(actor, op, text, direct=false, report=false, picture='', 
         socket.setTimeout(op==='round'?35000:receipt ? 6000 : 215000, () => socket.destroy(new Error('timeout')));
         socket.setEncoding('utf8');
         const room = actor.room ? sessionId({...actor,uid:''}) : '';
-        socket.write(JSON.stringify({session:sessionId(actor),room,level:actor.level,direct,report,picture,full:actor.level>0,op,text,...receipt})+'\n');
+        socket.write(JSON.stringify({session:sessionId(actor),room,level:actor.level,direct,report,picture,full:op!=='member_draw' && actor.level>0,op,text,...receipt})+'\n');
         let data = '';
         for await (const chunk of socket) {
             data += chunk;
@@ -104,6 +104,21 @@ async function readCSV(files) {
     return text;
 }
 
+// 群成员生图不进入图库续搜或管理路由。仅网关本轮校验后才能附加此标志。
+const memberOrder=Symbol('memberOrder');
+function addressedMember(actor,msg) {
+    if (!actor?.room || ![0,1].includes(actor.level) || actor.gameOnly || !plain(msg) ||
+        msg.messageReference || msg.raw?.message_reference || msg.raw?.ref_msg_idx ||
+        msg.raw?.attachments?.length || msg.raw?.msg_elements?.length ||
+        !actor.uid.trim() || actor.uid!==msg.senderId || !ownerOpenId.trim()) return false;
+    const tags=actor.mentions;
+    for (const list of [tags,msg.raw?.mentions??[]]) {
+        if (!Array.isArray(list) || list.length>1 || list.some(tag=>tag?.is_you!==true)) return false;
+    }
+    return msg.rawEventType==='GROUP_AT_MESSAGE_CREATE' ||
+        (msg.rawEventType==='GROUP_MESSAGE_CREATE' && tags.length===1);
+}
+
 /** 按 actor 和 msg 处理授权、诊断与对话，敏感名单只发已绑定私聊，文件仅回复本次发起方。 */
 async function route(actor, msg) {
     const {text,level,peer,room} = actor;
@@ -124,6 +139,16 @@ async function route(actor, msg) {
         if (reply==='') return [];
         if (typeof reply?.paragraph==='string') return reply;
         return typeof reply==='string' ? reply.split('\n').slice(0,3) : reply;
+    }
+    if (room && [0,1].includes(level) &&
+        /^(?:麻烦|请)?(?:给我|为我|帮我)? *(?:AI生图|生图|(?:画|绘制|生成)一[幅张])/iu.test(text.normalize('NFKC'))) {
+        if (!addressedMember(actor,msg)) return '请在已开放的群里单独 @ 我并输入「生图」和画面描述。';
+        const result=await progress(request(actor,'member_draw',text,true),target,'正在核验本次生图请求。');
+        if (result?.art && result.generated===true && !result.search) {
+            return {[memberOrder]:true,art:result.art,art_ticket:result.art_ticket,paragraph:'AI 生成图片'};
+        }
+        return !result?.art && typeof result?.paragraph==='string'
+            ? result.paragraph.slice(0,450) : '没有收到合格的生成结果，未自动重试。';
     }
     const handled = await acl.manage(actor,text);
     if (handled?.privatePages && level===3 && peer && room) {
@@ -407,6 +432,15 @@ async function receive(msg) {
                 if (typeof page==='string' && page.length<=1200) await bot.sendText(target,page);
             }
         } else if (answer?.art) {
+            const current=acl.identify(msg);
+            const allowed=answer[memberOrder]===true
+                ? addressedMember(current,msg) && current.level===actor.level
+                : current?.level>=2 && actor.level>=2;
+            if (!allowed || sessionId(current)!==key || target.targetId!==(current.room || current.uid)) {
+                if (typeof answer.art_ticket==='string' && /^[a-f0-9]{32}$/.test(answer.art_ticket))
+                    await request(actor,'art_receipt','',false,false,'',{ticket:answer.art_ticket,accepted:false});
+                return;
+            }
             await deliverArt(bot,target,answer,(ticket,accepted)=>
                 request(actor,'art_receipt','',false,false,'',{ticket,accepted}));
         } else if (typeof answer?.paragraph==='string') {

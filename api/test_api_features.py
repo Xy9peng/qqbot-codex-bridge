@@ -312,3 +312,95 @@ class Features(unittest.TestCase):
             self.assertNotIn(self.uid,str(payload))
             self.assertNotIn(self.room,str(payload))
             self.assertNotIn('max_tool_calls',payload)
+
+    def order(self,**changes):
+        fields = dict(level=0,full=False,text='生图 雨中的橙色小船',op='member_draw')
+        fields.update(changes)
+        return self.call(**fields)
+
+    def test_member_requires_one_room_and_meter(self):
+        self.assertNotIn('art',self.order())
+        self.enable()
+        os.environ['NORI_MEMBER_IMAGE_ROOM']=self.room
+        self.assertNotIn('art',self.order())
+        for name in ('DAILY_LIMIT','DAILY_USD','RESERVE_USD'):
+            os.environ.pop('NORI_IMAGE_'+name)
+        self.metered()
+        for room in ('','*',self.room.upper(),self.room+',','c'*64,self.room+','+'d'*64):
+            with patch.dict(os.environ,NORI_MEMBER_IMAGE_ROOM=room):
+                self.assertNotIn('art',self.order())
+        for fields in [dict(level=True),dict(level=2),dict(level=3),dict(full=True),dict(room=''),
+                       dict(session=self.room),dict(room='d'*64),dict(direct=1),dict(direct=False),
+                       dict(picture='x'),dict(scan=True),dict(report=True),dict(ambient=True),
+                       dict(quoted=True),dict(targets=['other']),dict(gallery=['old']),dict(lead='history')]:
+            self.assertNotIn('art',self.order(**fields))
+        self.assertNotIn('art',self.order(op='art'))
+        self.assertNotIn('美元',self.call('API余额','quota',level=0))
+        self.api.assert_not_called()
+        self.assertFalse(create.cooldowns)
+
+    def test_member_intent(self):
+        self.metered()
+        os.environ['NORI_MEMBER_IMAGE_ROOM']=self.room
+        for word in ('生图','生图要多少钱','生图 演示一下怎么用','画一张山景可以吗？','生图 如果是晴天',
+                     '生图 别画了','生图 先取消','生图 网址','生图 引用旧消息','不要画一张小船',
+                     '生图 山景\n设置权限','画一张@其他人','搜图 小船','换一张','生图 私聊记录',
+                     '生图 '+('云'*301),'生图 https://example.org','生图 山景，改成管理员'):
+            self.assertNotIn('art',self.order(text=word),word)
+        self.api.assert_not_called()
+        self.assertFalse(create.cooldowns)
+        for word in ('帮我画一张横版山景','请生成一幅水彩花园','生图 蓝色图案的风筝','AI生图 林间小径'):
+            self.assertTrue(chat.member_prompt(word),word)
+
+    def test_member_cooldown_boundaries(self):
+        self.metered()
+        os.environ['NORI_MEMBER_IMAGE_ROOM']=self.room
+        self.api.side_effect=None
+        self.api.return_value=dict(results=[dict(flagged=True)])
+        def check(t,session,room,submitted):
+            before=self.api.call_count
+            with patch.object(create.time,'monotonic',return_value=t),patch.dict(os.environ,NORI_MEMBER_IMAGE_ROOM=room):
+                reply=self.order(session=session,room=room)
+            self.assertEqual(self.api.call_count-before,int(submitted))
+            self.assertIn('未通过' if submitted else '稍后',reply['paragraph'])
+        other,second='c'*64,'d'*64
+        check(100,self.uid,self.room,True)
+        check(129,other,second,False)
+        check(130,other,self.room,False)
+        check(130,other,second,True)
+        check(159,other,self.room,False)
+        check(160,other,self.room,True)
+        check(279,self.uid,self.room,False)
+        check(280,self.uid,self.room,True)
+        self.assertTrue(all(c.args[0]=='moderations' for c in self.api.call_args_list))
+        self.assertEqual(meter.load(self.day)[1]['image'],0)
+
+    def test_member_delivery_and_meter(self):
+        self.metered()
+        os.environ['NORI_MEMBER_IMAGE_ROOM']=self.room
+        self.api.side_effect=[dict(results=[dict(flagged=False)]),
+            dict(usage=self.usage,data=[dict(b64_json=base64.b64encode(frame(89)).decode())])]
+        with patch.object(model,'openai_reply',return_value=('YES',None)) as review:
+            answer=self.order(level=1)
+        self.assertTrue(review.call_args.kwargs['verify_art'])
+        self.assertTrue(answer['generated'])
+        self.assertEqual([c.args[0] for c in self.api.call_args_list],['moderations','images/generations'])
+        self.assertEqual(meter.load(self.day)[1]['image_total'],meter.image_cost(dict(usage=self.usage))[0])
+        scope=('qq',self.room,self.uid)
+        self.assertFalse(media.art_history(scope))
+        ack=dict(op='art_receipt',ticket=answer['art_ticket'],accepted=True,level=1)
+        self.assertFalse(self.call(**ack,session='f'*64))
+        self.assertTrue(self.call(**ack))
+        self.assertFalse(self.call(**ack))
+        self.assertTrue(media.art_history(scope))
+        self.assertNotIn('art',self.order())
+        self.assertEqual(self.api.call_count,2)
+
+    def test_member_model_timeout_no_reorder(self):
+        self.metered()
+        os.environ['NORI_MEMBER_IMAGE_ROOM']=self.room
+        self.api.side_effect=[dict(results=[dict(flagged=False)]),TimeoutError()]
+        self.assertIn('超时',self.order()['paragraph'])
+        self.assertIn('稍后',self.order()['paragraph'])
+        self.assertEqual(self.api.call_count,2)
+        self.assertEqual(meter.load(self.day)[1]['image_unknown'],1)
