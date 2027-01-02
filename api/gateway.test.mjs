@@ -7,13 +7,13 @@ import assert from 'node:assert/strict';
 const operations=[],out=[];
 const owner='sample-owner';
 const ticket='d'.repeat(32);
-let handler,db,sequence=0,confirmed=true,notifyOwner,receipt,slow=false;
+let handler,db,sequence=0,confirmed=true,ready,receipt,slow=false;
 const destinations=[];
 class Store extends DatabaseSync {
     constructor() { super(':memory:'); db=this; }
 }
 class LocalBot {
-    on(event,start) { if (event==='message') handler=start; }
+    on(event,start) { if (event==='message') handler=start; if (event==='ready') ready=start; }
     async start() {}
     async sendText(target,text) {
         out.push(text);
@@ -34,7 +34,6 @@ function answer(req) {
         if (req.text.endsWith('变更')) db.exec("INSERT INTO grants(app,room,uid,level,pending) VALUES('demo','test-room','changed',1,0)");
         return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,search:req.text.endsWith('混入')};
     case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
-    case 'alert': return req.action==='take'?{amount:5,token:ticket}:true;
     case 'recall': return '回看回答';
     case 'chat': return '回复';
     case 'round_ack':
@@ -68,7 +67,7 @@ const hook=registerHooks({resolve(id,ctx,next){
     if (!ctx.parentURL?.endsWith('/nori-api-bot.mjs') || !mocks.has(id)) return next(id,ctx);
     return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(mocks.get(id))};
 }});
-try { ({notifyOwner}=await import('./nori-api-bot.mjs')); }
+try { await import('./nori-api-bot.mjs'); }
 finally { hook.deregister(); delete globalThis.fixture; }
 
 function emit(content,author=owner,room='',at=true,extra={}) {
@@ -160,19 +159,36 @@ test('回看只处理当前群、当前发言者的文字，不重放指令',asy
     await emit('回看最近十条消息','writer','r3');
     assert.match(out.at(-1),/没有找到/);
 });
-test('费用只投主人私聊，空回执不确认',async()=>{
-    for (const [result,actions] of [[undefined,['take']],[{message:{id:'0'}},['take']],
-        [new Error('timeout'),['take']],[Object.assign(new Error(),{bizCode:1}),['take','rejected']],
-        [{message:{id:'valid'}},['take','sent']]]) {
+test('官方端不轮询费用，主人被动查询只回复原消息一次，不修改票据',async()=>{
+    reset();
+    const original=globalThis.setInterval;
+    try {
+        globalThis.setInterval=()=>assert.fail('unexpected poll');
+        ready();
+    } finally { globalThis.setInterval=original; }
+    const log=console.log,states=[];
+    try {
+        console.log=(label,state)=>{if (label==='qq: usage reply') states.push(state);};
+        for (const [result,expected] of [[undefined,'unknown'],[{id:'0'},'unknown'],
+            [{message:{id:'nested'}},'unknown'],[{id:'text',degraded:['text']},'unknown'],
+            [new Error('timeout'),'unknown'],[Object.assign(new Error(),{bizCode:1}),'rejected'],
+            [{id:'text',timestamp:1},'accepted']]) {
+            reset();
+            receipt=result;
+            await emit('今日用量');
+            assert.deepEqual(operations.map(x=>x.op),['quota']);
+            assert.equal(operations[0].level,3);
+            assert.deepEqual(destinations.at(-1),{scope:'c2c',targetId:owner,msgId:'sample-'+sequence});
+            assert.deepEqual(out,['账本']);
+            assert.equal(states.at(-1),expected);
+        }
+        assert.equal(states.length,7);
         reset();
-        receipt=result;
-        await notifyOwner();
-        assert.deepEqual(operations.map(x=>x.action),actions);
-        assert.deepEqual(destinations.at(-1),{scope:'c2c',targetId:owner});
-        assert.equal(out.length,1);
-        assert.match(out[0],/5 美元/);
-    }
-    receipt=undefined;
+        await emit('今日用量',owner,'',true,{replyTarget:{scope:'c2c',targetId:owner}});
+        await emit('今日用量',owner,'',true,{senderId:'other'});
+        assert.deepEqual(operations,[]);
+        assert.deepEqual(out,[]);
+    } finally { console.log=log; receipt=undefined; }
 });
 test('慢图片先提示一次，原请求只提交一次',async()=>{
     reset();

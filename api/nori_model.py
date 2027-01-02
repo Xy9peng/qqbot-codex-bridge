@@ -707,10 +707,10 @@ def handle(state, request, uid, pid):
     room = request.get('room','')
     if not isinstance(room,str) or (room and not re.fullmatch('[0-9a-f]{64}',room)):
         raise ValueError()
+    # 官方网关没有主动提醒路由，旧网关请求也不能领取或确认共享票据。
+    if action=='alert':
+        return None
     if source=='qq' and request.get('level')==3:
-        if action=='alert' and not room:
-            with FILES_LOCK:
-                return meter.threshold(request.get('action'),request.get('token'))
         if action=='recall' and room:
             return revisit(request.get('text'),'official-'+room)
     if action=='member_draw':

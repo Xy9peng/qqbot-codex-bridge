@@ -106,6 +106,7 @@ async function readCSV(files) {
 
 // 群成员生图不进入图库续搜或管理路由。仅网关本轮校验后才能附加此标志。
 const memberOrder=Symbol('memberOrder');
+const usageHandled=Symbol('usageHandled');
 function addressedMember(actor,msg) {
     if (!actor?.room || ![0,1].includes(actor.level) || actor.gameOnly || !plain(msg) ||
         msg.messageReference || msg.raw?.message_reference || msg.raw?.ref_msg_idx ||
@@ -163,9 +164,14 @@ async function route(actor, msg) {
     if (typeof handled==='string') return handled;
     if (/额度|余额|用量|费用|消耗|剩|多少钱|api.*多少/i.test(text.normalize('NFKC'))) {
         const verified=plain(msg)?acl.billing(actor):0;
+        if (verified===3 && (actor.uid!==ownerOpenId || !ownerOpenId.trim())) return [];
         const answer=await request({...actor,level:verified},'quota',text,verified>0);
         if (answer!==null) {
             if (verified && acl.billing(acl.identify(msg))<verified) return '授权已失效。';
+            if (verified===3) {
+                console.log('qq: usage reply',await replyUsage(target,answer));
+                return usageHandled;
+            }
             return answer;
         }
     }
@@ -279,23 +285,20 @@ function remember(actor,key,start,save) {
     mark(history,room,[...rows.slice(-19),{key,time:start,body}]);
 }
 
-export async function notifyOwner() {
-    if (!ownerOpenId || !ownerOpenId.trim() || db.prepare('SELECT uid FROM owners WHERE app=?').get(appId)?.uid!==ownerOpenId) return;
-    const actor={room:'',uid:ownerOpenId,level:3};
-    const notice=(action,token)=>request(actor,'alert','',false,false,'',{action,token});
-    const item=await notice('take');
-    if (!Number.isSafeInteger(item?.amount) || item.amount<=0 || item.amount%5 ||
-        typeof item.token!=='string' || !/^[a-f0-9]{32}$/.test(item.token)) return;
-    let reply;
+// 仅发送本次主人私聊的用量答复。SDK 1.1.0 的文本回执直接返回 id。
+// 被动查询不领取、确认或放弃任何费用票据，未知结果也不重发。
+async function replyUsage(target,text) {
+    if (target.scope!=='c2c' || target.targetId!==ownerOpenId || !ownerOpenId.trim() ||
+        typeof target.msgId!=='string' || !target.msgId.trim() || typeof text!=='string' ||
+        db.prepare('SELECT uid FROM owners WHERE app=?').get(appId)?.uid!==ownerOpenId) return 'blocked';
     try {
-        reply=await bot.sendText({scope:'c2c',targetId:ownerOpenId},
-            '生图累计估算已达 '+item.amount+' 美元，仅统计明细完整的生图请求，不含核图。请以官方账单为准。');
-    } catch (err) {
-        if (Number.isInteger(err?.bizCode) && err.bizCode>0) await notice('rejected',item.token);
-        return;
+        const reply=await bot.sendText(target,text);
+        const id=reply?.id;
+        return !reply?.degraded && typeof id==='string' && id.trim() && id.trim()!=='0'
+            ? 'accepted' : 'unknown';
+    } catch (error) {
+        return Number.isInteger(error?.bizCode) && error.bizCode>0 ? 'rejected' : 'unknown';
     }
-    const id=reply?.message?.id;
-    if (typeof id==='string' && id.trim() && id.trim()!=='0') await notice('sent',item.token);
 }
 
 const themes = new Map();
@@ -426,6 +429,7 @@ async function receive(msg) {
         let answer;
         try { answer = await route(actor,msg); }
         catch { console.log('qq: route failed'); answer='服务暂不可用，请稍后再试。'; }
+        if (answer===usageHandled) return;
         const processed = Date.now();
         if (Array.isArray(answer?.pages) && !actor.room && actor.level>=2) {
             for (const page of answer.pages) {
@@ -466,12 +470,7 @@ async function receive(msg) {
     }
 }
 
-let noticeTimer;
-bot.on('ready',()=>{
-    console.log('qq: ready');
-    if (ownerOpenId && !noticeTimer)
-        noticeTimer=setInterval(()=>notifyOwner().catch(()=>console.log('qq: expense check unavailable')),30000).unref();
-});
+bot.on('ready',()=>console.log('qq: ready'));
 bot.on('error',error=>console.log('qq: gateway error',Number(error?.bizCode)||0));
 bot.on('message',(_,msg)=>receive(msg).catch(error=>console.log('qq: delivery failed',Number(error.bizCode)||0)));
 try { await bot.start(); }

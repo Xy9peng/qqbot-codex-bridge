@@ -79,7 +79,7 @@ def health():
 
 
 def mode():
-    return '每累计 5 美元提醒，不设每日生图上限' if usage.alerts() else '每日生图预算模式'
+    return '累计每 5 美元分档，官方端仅供主人私聊查询，不设每日生图上限' if usage.alerts() else '每日生图预算模式'
 
 
 def member_order(req,scope,review,lock):

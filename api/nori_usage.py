@@ -1,5 +1,7 @@
-"""2026/12/28 12:51:46  Maintainers  依据 Responses 估算赠送额度，只持久化日期、金额和计数。"""
+"""2026/12/28 12:51:46  Maintainers  依据 Responses 估算赠送额度，只持久化日期、金额、计数和提醒状态。"""
 import datetime as dt
+import fcntl
+from functools import wraps
 import json
 import os
 import secrets
@@ -47,8 +49,41 @@ def alerts():
             and os.getenv('NORI_IMAGE_MODEL')==IMAGE_MODEL)
 
 
+def serialized(operation):
+    """固定锁文件覆盖整个读改写过程。替换 usage.json 不会替换锁的 inode。"""
+    @wraps(operation)
+    def run(*args,**kwargs):
+        root = os.getenv('NORI_PREFS')
+        if not root:
+            return operation(*args,**kwargs)
+        fd = os.open(str(Path(root)/'usage.lock'),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            return operation(*args,**kwargs)
+        finally:
+            os.close(fd)
+    return run
+
+
+# 最新一档待核对时保留非票据标记，旧版读到后也不会重投该档。
+UNCONFIRMED = 'unconfirmed'
+CLAIM_SECONDS = 300
+
+
+def next_notice(book):
+    pending = book.get('alert_unknown_usd',[])
+    return max(book.get('notified_usd',0),pending[-1] if pending else 0)+5
+
+
+def archive_notice(book,amount):
+    book.setdefault('alert_unknown_usd',[]).append(amount)
+    book['alert_id'] = UNCONFIRMED
+    book.pop('alert_until',None)
+
+
+@serialized
 def threshold(action,token):
-    # 调用方持有 FILES_LOCK。先落盘再交给网关，重启或回执不明时保留原票据。
+    """每次只领一档。锁内落盘，锁外发送。只有匹配的票据能确认或拒绝。"""
     if not alerts() or not os.getenv('NORI_PREFS'):
         return None
     try:
@@ -56,22 +91,39 @@ def threshold(action,token):
     except ValueError:
         return None
     path,book = load(dt.datetime.now(BEIJING).date().isoformat())
-    due = book.get('notified_usd',0)+5
+    due = next_notice(book)
+    active = book.get('alert_id')
+    now = time.time()
     if action=='take':
-        if (book.get('image_total',0)<due*USD or book.get('alert_id')
-                or book.get('retry_at',0)>time.time()):
+        if active and active!=UNCONFIRMED:
+            # 崩溃遗留的票据（含没有期限的旧版票据）投递结果未知，永不自动重发。
+            if now<book.get('alert_until',0):
+                return None
+            archive_notice(book,due)
+            due += 5
+            if book.get('image_total',0)<due*USD:
+                save(path,book)
+                return None
+        if book.get('image_total',0)<due*USD or book.get('retry_at',0)>now:
             return None
+        book.pop('retry_at',None)
         book['alert_id'] = secrets.token_hex(16)
+        book['alert_until'] = now+CLAIM_SECONDS
         save(path,book)
         return dict(amount=due,token=book['alert_id'])
-    if not token or token!=book.get('alert_id') or action not in ('sent','rejected'):
+    if (not token or token!=active or active==UNCONFIRMED
+            or action not in ('sent','rejected','unknown')):
         return False
     del book['alert_id']
+    book.pop('alert_until',None)
     if action=='sent':
         book['notified_usd'] = due
-        book.pop('retry_at',None)
+    elif action=='rejected':
+        book['retry_at'] = now+300
+        if due>book.get('notified_usd',0)+5:
+            book['alert_id'] = UNCONFIRMED
     else:
-        book['retry_at'] = int(time.time())+300
+        archive_notice(book,due)
     save(path,book)
     return True
 
@@ -93,6 +145,7 @@ def budget():
     return int(limit),cap,hold
 
 
+@serialized
 def hold(kind):
     """在共享账本锁内写入尝试次数和生图待确认标志。进程异常退出后不自动补单。"""
     today = dt.datetime.now(BEIJING).date().isoformat()
@@ -162,12 +215,21 @@ def load(day):
 
 
 def save(path, book):
-    """在串行服务中原子更新 path 的汇总 book，无返回值。"""
+    """调用方持有稳定的文件锁。先同步内容，再替换文件并同步父目录。"""
     temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(book),encoding='utf-8')
+    with temp.open('w',encoding='utf-8') as stream:
+        json.dump(book,stream)
+        stream.flush()
+        os.fsync(stream.fileno())
     temp.replace(path)
+    directory = os.open(str(path.parent),os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
+@serialized
 def record(model, result):
     """累计 model 的一次 result，None 仅记官方用尽提示，不存正文和标识。"""
     if 'NORI_PREFS' not in os.environ:
@@ -198,6 +260,7 @@ def record(model, result):
     save(path,b)
 
 
+@serialized
 def reply(request, private, *, calibrate=False):
     """核对 request 角色及 private 来源，返回额度说明。只有已验证的校准入口可以修改金额。"""
     cmd = command(request['text'])
@@ -222,12 +285,23 @@ def reply(request, private, *, calibrate=False):
         save(path,b)
     lines = []
     if request.get('level')==3 and alerts():
+        due = next_notice(b)
         lines.append('生图累计估算 {:.5f} 美元，下一档 {} 美元。'.format(
-            b.get('image_total',0)/USD,b.get('notified_usd',0)+5))
+            b.get('image_total',0)/USD,due))
+        lines.append('最近确认受理 {} 美元档。'.format(b['notified_usd']) if b.get('notified_usd')
+                     else '暂无确认受理的费用提醒。')
         if b.get('image_unknown'):
             lines.append('另有 {} 次生图缺少明细，未计入累计。'.format(b['image_unknown']))
-        if b.get('alert_id'):
-            lines.append('费用提醒回执待核对，未重复发送。')
+        pending = b.get('alert_unknown_usd',[])
+        if pending:
+            lines.append('回执待核对共 {} 档，最近为 {} 美元，不自动重发。'.format(
+                len(pending),'、'.join(map(str,pending[-5:]))))
+        if b.get('alert_id') and b['alert_id']!=UNCONFIRMED:
+            lines.append('{} 美元档回执待核对，未重复发送。'.format(due))
+        elif b.get('retry_at'):
+            lines.append('{} 美元档曾被明确拒绝，等待重试。'.format(due))
+
+        lines.append('官方端只供查询，主动提醒仅由已授权的 OneBot 处理。')
     if b.get('image_pending'):
         lines.append('生图结果待核对，暂停余额估算。')
     elif b.get('exhausted'):

@@ -265,7 +265,7 @@ class Features(unittest.TestCase):
     def test_alert_steps_and_receipts(self):
         self.metered()
         def alert(action='take',token=''):
-            return self.call('',op='alert',room='',level=3,action=action,token=token)
+            return meter.threshold(action,token)
         def spend(cents):
             size = cents*2000-6
             meter.record(meter.IMAGE_MODEL,dict(usage=dict(input_tokens=size,output_tokens=1,
@@ -296,6 +296,113 @@ class Features(unittest.TestCase):
         self.assertFalse(alert())
         self.assertIn('回执待核对',meter.reply(dict(text='API余额',level=3),True))
         self.assertNotIn('下一档',meter.reply(dict(text='API余额',level=2),True))
+
+    def test_unknown_does_not_replay_or_block_later_steps(self):
+        self.metered()
+        path,book = meter.load(self.day)
+        book.update(image_total=20*meter.USD,notified_usd=5)
+        meter.save(path,book)
+        with patch.object(meter.time,'time',return_value=1000):
+            item = meter.threshold('take','')
+            self.assertEqual(item['amount'],10)
+            self.assertTrue(meter.threshold('unknown',item['token']))
+            self.assertFalse(meter.threshold('sent',item['token']))
+            self.assertFalse(meter.threshold('sent',meter.UNCONFIRMED))
+            self.assertEqual(meter.load(self.day)[1]['notified_usd'],5)
+            next_item = meter.threshold('take','')
+            self.assertEqual(next_item['amount'],15)
+            self.assertTrue(meter.threshold('rejected',next_item['token']))
+        with patch.object(meter.time,'time',return_value=1299):
+            self.assertFalse(meter.threshold('take',''))
+        with patch.object(meter.time,'time',return_value=1300):
+            for amount in (15,20):
+                current = meter.threshold('take','')
+                self.assertEqual(current['amount'],amount)
+                self.assertTrue(meter.threshold('sent',current['token']))
+            self.assertFalse(meter.threshold('take',''))
+        book = meter.load(self.day)[1]
+        self.assertEqual((book['alert_unknown_usd'],book['notified_usd']),([10],20))
+        query = dict(text='今日用量',level=3)
+        self.assertIn('最近为 10 美元',meter.reply(query,True))
+        self.assertNotIn('回执待核对',meter.reply(dict(query,level=2),True))
+        self.assertNotIn('回执待核对',meter.reply(query,False))
+
+    def test_legacy_ticket_after_upgrade(self):
+        self.metered()
+        path,book = meter.load(self.day)
+        token = 'c'*32
+        book.update(image_total=10*meter.USD,notified_usd=5,alert_id=token)
+        meter.save(path,book)
+        self.assertFalse(meter.threshold('take',''))
+        self.assertFalse(meter.threshold('rejected',token))
+        book = meter.load(self.day)[1]
+        self.assertEqual(book['alert_unknown_usd'],[10])
+        self.assertTrue(book['alert_id'])  # 旧版同样不会重领未确认的档位
+        self.assertFalse(meter.threshold('take',''))
+        book['image_total'] += 5*meter.USD
+        meter.save(path,book)
+        self.assertEqual(meter.threshold('take','')['amount'],15)
+
+    def test_process_claim_crash_and_parallel_record(self):
+        self.metered()
+        path,book = meter.load(self.day)
+        book['image_total'] = 10*meter.USD
+        meter.save(path,book)
+        # 两个独立解释器同时领票，在读完快照后延时，扩大无锁实现的竞争窗口。
+        worker = """
+import json,os,sys,time
+import nori_usage as meter
+original = meter.load
+def delayed(day):
+    pair = original(day)
+    time.sleep(.05)
+    return pair
+meter.load = delayed
+print('ready',flush=True)
+input()
+item = meter.threshold('take','')
+for _ in range(3):
+    meter.record('fixture',{})
+print(json.dumps(item),flush=True)
+os._exit(0)
+"""
+        with ExitStack() as stack:
+            jobs = [stack.enter_context(subprocess.Popen(
+                [sys.executable,'-B','-c',worker],cwd=str(model.Path(meter.__file__).parent),
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE)) for _ in range(2)]
+            for job in jobs:
+                self.assertEqual(job.stdout.readline(),b'ready\n')
+            for job in jobs:
+                job.stdin.write(b'go\n')
+                job.stdin.flush()
+            results = [json.loads(job.communicate(timeout=10)[0]) for job in jobs]
+        self.assertEqual([item['amount'] for item in results if item],[5])
+        book = meter.load(self.day)[1]
+        self.assertEqual(book['calls'],6)
+        with patch.object(meter.time,'time',return_value=book['alert_until']-1):
+            self.assertFalse(meter.threshold('take',''))
+        with patch.object(meter.time,'time',return_value=book['alert_until']):
+            item = meter.threshold('take','')
+            self.assertEqual(item['amount'],10)
+            self.assertFalse(meter.threshold('sent',book['alert_id']))
+            self.assertTrue(meter.threshold('sent',item['token']))
+        self.assertEqual(meter.load(self.day)[1]['alert_unknown_usd'],[5])
+        self.assertFalse(meter.threshold('take',''))
+
+    def test_official_quota_only(self):
+        self.metered()
+        path,book = meter.load(self.day)
+        book.update(image_total=10*meter.USD,alert_unknown_usd=[5],alert_id=meter.UNCONFIRMED)
+        meter.save(path,book)
+        before = path.read_bytes()
+        for action in ('take','sent','rejected','unknown'):
+            self.assertFalse(self.call('',op='alert',room='',level=3,action=action,token=meter.UNCONFIRMED))
+        owner = self.call('今日用量',op='quota',room='',level=3)
+        self.assertIn('回执待核对',owner)
+        self.assertIn('下一档 10 美元',owner)
+        self.assertNotIn('回执待核对',self.call('今日用量',op='quota',room='',level=2))
+        self.assertNotIn('回执待核对',self.call('今日用量',op='quota',level=3))
+        self.assertEqual(before,path.read_bytes())
 
     def test_history_text_only(self):
         response=Mock(status=200)
