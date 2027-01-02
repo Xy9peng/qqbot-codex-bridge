@@ -237,6 +237,15 @@ async function route(actor, msg) {
     // 2026/12/30 14:16:30  Maintainers  已核实的私聊管理员仅可设置人设，其余规则由模型服务校验主人身份。
     const direct = !room && level===3 && actor.uid===actor.master && !msg.refMsgIdx &&
         !msg.attachments?.length && !actor.mentions.length && !report;
+    if (dialogEnabled(actor) && !report && plain(msg) && ordinary(prompt) && eligible(actor,msg) &&
+        (msg.rawEventType==='GROUP_AT_MESSAGE_CREATE' || actor.mentions.some(m=>m.is_you===true)) &&
+        actor.mentions.length<=1 && !(msg.raw?.mentions?.length>1)) {
+        if (!eligible(acl.identify(msg),msg)) return [];
+        const body=await dialogAnswer(actor,'direct',prompt,actor.previous,actor.previous);
+        if (!body) return [];
+        actor.chatPrompt=prompt;
+        return [body];
+    }
     const result = await request(actor,'chat',prompt,direct,Boolean(report));
     if (!report && typeof result?.paragraph==='string') return result;
     if (!report && result?.sticker) return result;
@@ -246,7 +255,7 @@ async function route(actor, msg) {
         return failed?failed+'\n'+result.slice(0,850):'';
     }
     const lines=result.slice(0,1200).split('\n').filter(Boolean).slice(0,3);
-    if (room && !report && plain(msg) && ordinary(prompt) && eligible(actor,msg,80000)) actor.chatPrompt=prompt;
+    if (room && !dialogEnabled(actor) && !report && plain(msg) && ordinary(prompt) && eligible(actor,msg,80000)) actor.chatPrompt=prompt;
     return lines;
 }
 
@@ -379,14 +388,43 @@ function ordinary(s) {
 function validReceipt(reply) {
     return !reply?.degraded && typeof reply?.id==='string' && !!reply.id.trim() && reply.id.trim()!=='0';
 }
-function saveTurn(key,room,origin,q,body,receipts) {
+function dialogEnabled(actor) {
+    return actor.room && process.env.NORI_DIALOG_ROOM===sessionId({...actor,uid:''});
+}
+
+let recentDialog;
+async function dialogAnswer(actor,mode,q,current,selected) {
+    const now=Date.now(), direct=mode==='direct';
+    if (!direct && (!current?.left || now>=current.hard || !selected || now-selected.stamp>=75000)) return;
+    const rows=current?[current,...current.older]:[];
+    const branch=selected?rows.slice(rows.indexOf(selected)).filter(r=>now-r.stamp<75000 && now<r.hard).slice(0,3):[];
+    if (!direct && !branch.length) return;
+    const key=sessionId(actor);
+    const digest=createHash('sha256').update(q).digest('hex');
+    if (recentDialog?.key===key && recentDialog.mode===mode && recentDialog.digest===digest && now-recentDialog.at<5000) {
+        if (direct && !ownerTurn) ownerTurn=current;
+        return;
+    }
+    recentDialog={key,mode,digest,at:now};
+    const turns=branch.map(r=>r.lines.slice(1)).reverse();
+    const hard=direct?now+150000:current.hard;
+    const value=await request(actor,'follow',{mode,prompt:q,turns});
+    if (Date.now()>=hard) return;
+    if (!value || Object.keys(value).length!==1 || typeof value.reply!=='string' ||
+        !value.reply.trim() || value.reply.length>1100)
+        return mode==='implicit'?undefined:'对话服务暂时不可用，请稍后再试。';
+    actor.dialog={hard,left:direct?3:current.left-1,older:branch.map(({older,...r})=>r)};
+    return value.reply;
+}
+
+function saveTurn(key,room,origin,q,body,receipts,plan) {
     if (!receipts.length || !receipts.every(validReceipt) || !body.trim() || body.length>1200 ||
         /暂时不可用|服务未完成|正在处理中|验证码|密钥|密码|[0-9]{5,}/.test(body)) return;
     const refs=receipts.map(x=>x.ext_info?.ref_idx).filter(x=>typeof x==='string' && x.trim() && x!=='0');
     const stamp=Date.now();
     const {older=[],...last}=ownerTurn??{};
     const history=last.key===key ? [last,...older].filter(row=>stamp-row.stamp<75000).slice(0,3) : [];
-    ownerTurn={key,room,lines:[origin,q,body],refs,stamp,interrupted:false,older:history};
+    ownerTurn={key,room,lines:[origin,q,body],refs,stamp,interrupted:false,older:history,...plan};
 }
 function matches(row,q,msg) {
     if (!row || Date.now()-row.stamp>=75000 || Date.parse(msg.timestamp)<row.stamp-999 ||
@@ -398,6 +436,8 @@ function matches(row,q,msg) {
              elements[0]?.msg_idx===msg.refMsgIdx));
     }
     if (!plain(msg) || msg.mentions?.length || msg.raw?.mentions?.length || row.paused) return false;
+    if (row.hard) return !row.interrupted && Date.now()-row.stamp<=25000 && q.length<=200 &&
+        !/^(?:取消|停止|别回了|联网|好[的吧呀]?|行|收到|谢谢|赞同|附议|对啊|嗯+|哈哈+)[！!。 ]*$/.test(q);
     if (/^(?:不至于|不可能|开玩笑|当真|真的|真的假的|怎么会|[骗逗唬哄蒙][我人])(?:的|了)?(?:[吗吧嘛啊呀][?？!！。]?|[?？])$/.test(q))
         return !row.interrupted && Date.now()-row.stamp<=15000;
     if (/^(?:你刚才说|接着讲|继续说|换个例子|(?:请|能不能|可以)?再(?:举|展开|详细|具体|讲|说|解释))/.test(q)) return true;
@@ -421,7 +461,7 @@ async function receive(msg) {
     if (!dedupe.run(eventKey,start).changes) return;
     if (!ownerOpenId && actor.gameOnly) return;
     const allowed=eligible(actor,msg);
-    if (ownerTurn && start-ownerTurn.stamp>=75000) ownerTurn=undefined;
+    if (ownerTurn && (start-ownerTurn.stamp>=75000 || start>=ownerTurn.hard)) ownerTurn=undefined;
     if (ownerTurn?.key===key && actor.peer!==ownerOpenId) ownerTurn=undefined;
     if (actor.gameOnly && /^(?:抢答|我猜|答案是)/.test(actor.text) && !live) return;
     const previous=ownerTurn?.key===key ? ownerTurn : undefined;
@@ -457,7 +497,10 @@ async function receive(msg) {
         catch { if (!actor.gameOnly) await bot.sendText(target,'猜图服务未确认，未重试。'); return; }
     }
     if (ownerTurn && ownerTurn.room===actor.room && ownerTurn.key!==key) ownerTurn.interrupted=true;
-    if (previous && !actor.gameOnly && !msg.refMsgIdx) ownerTurn=undefined;
+    if (previous && !actor.gameOnly && !msg.refMsgIdx && !active.has(key)) {
+        if (allowed && dialogEnabled(actor)) actor.previous=previous;
+        ownerTurn=undefined;
+    }
     const batch=windows.get(key);
     const addressed=!actor.gameOnly || (batch && batch.until>start && !aside.test(actor.text) && !command.test(actor.text));
     const rows=ownerOpenId && actor.room && solo && !follow && remember(actor,key,start,Boolean(addressed));
@@ -501,11 +544,13 @@ async function receive(msg) {
                 q=group.lines.join('\n');
             }
             if (!eligible(acl.identify(msg,true,true),msg)) return;
-            const answer=await request(actor,'follow',[...linked.lines,q]);
+            const answer=dialogEnabled(actor)?
+                await dialogAnswer(actor,msg.refMsgIdx?'quote':'implicit',q,previous,linked):
+                await request(actor,'follow',[...linked.lines,q]);
             if (typeof answer!=='string' || !answer.trim() || answer.length>1100 ||
                 !eligible(acl.identify(msg,true,true),msg,80000)) return;
             const receipt=await bot.sendText(target,answer);
-            saveTurn(key,actor.room,linked.lines[0],q,answer,[receipt]);
+            saveTurn(key,actor.room,linked.lines[0],q,answer,[receipt],actor.dialog);
         } finally { active.delete(key); }
         return;
     }
@@ -569,7 +614,7 @@ async function receive(msg) {
                 if (i) await new Promise(resolve=>setTimeout(resolve,450));
                 receipts.push(await bot.sendText(target,line));
             }
-            if (actor.chatPrompt) saveTurn(key,actor.room,actor.chatPrompt,actor.chatPrompt,answer.join(' '),receipts);
+            if (actor.chatPrompt) saveTurn(key,actor.room,actor.chatPrompt,actor.chatPrompt,answer.join(' '),receipts,actor.dialog);
         } else if (answer) await bot.sendText(target,answer);
         console.log('qq: submitted',target.scope,'processing_ms',processed-start,'delivery_ms',Date.now()-processed);
     } finally {

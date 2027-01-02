@@ -65,6 +65,49 @@ class Features(unittest.TestCase):
                           NORI_IMAGE_DAILY_LIMIT='2',NORI_IMAGE_RESERVE_USD='0.1',NORI_IMAGE_DAILY_USD='1')
         meter.reply(dict(text='校准额度 2 2099-01-01',level=3),True,calibrate=True)
 
+    def test_dialog_clock(self):
+        frame = dict(mode='implicit',turns=[['时差','各地不同']],prompt='东京呢')
+        def ask():
+            return self.call(frame,op='follow',direct=False,level=3)
+        self.assertIsNone(ask())
+        os.environ['HOME'] = os.environ['NORI_PREFS']
+        os.environ['NORI_DIALOG_ROOM'] = self.room
+        for bad in (dict(room='c'*64),dict(level=2),dict(direct=True)):
+            self.assertIsNone(self.call(frame,**dict(dict(op='follow',direct=False,level=3),**bad)))
+        last = dict(type='function_call',name='city_time',arguments=json.dumps(dict(city='东京')),
+                    status='completed',call_id='clock')
+        response = dict(status='completed',output=[last])
+        with patch('http.client.HTTPSConnection') as conn, patch.object(meter,'record') as record:
+            http = conn.return_value
+            http.getresponse.return_value.status = 200
+            http.getresponse.return_value.read.return_value = json.dumps(response)
+            self.assertRegex(ask()['reply'],r'东京 .*\+09:00$')
+            http.request.assert_called_once()
+            record.assert_called_once()
+            req = json.loads(http.request.call_args.args[2])
+            self.assertEqual([x['name'] for x in req['tools']],['city_time'])
+            self.assertEqual(len(req['tools'][0]['parameters']['properties']['city']['enum']),11)
+            self.assertEqual([x['content'] for x in req['input']],['时差','各地不同','东京呢'])
+            self.assertFalse(req['store'])
+        for args in ('{"city":"未知"}','{"city":"东京","city":"UTC"}','{"city":"东京","x":"y"}'):
+            last['arguments'] = args
+            with self.assertRaises(ValueError):
+                model.dialog_reply(response,'direct','时间')
+
+    def test_dialog_silent(self):
+        text = dict(type='output_text',text=json.dumps(dict(kind='silent',body='')))
+        item = dict(status='completed',type='message',role='assistant',content=[text])
+        response = dict(status='completed',output=[item])
+        self.assertEqual(model.dialog_reply(response,'implicit','短句'),dict(silent=True))
+        for mode in ('direct','quote'):
+            with self.assertRaises(ValueError):
+                model.dialog_reply(response,mode,'短句')
+        text['text'] = json.dumps(dict(kind='answer',body='秋天更凉'))
+        self.assertEqual(model.dialog_reply(response,'quote','秋天呢'),dict(reply='秋天更凉'))
+        response['output'].append(item)
+        with self.assertRaises(ValueError):
+            model.dialog_reply(response,'implicit','短句')
+
     def test_follow_authenticated_service(self):
         rows = ['季风','什么是季风','风向随季节改变','再举个例子']
         with patch.object(model,'openai_reply',return_value=('夏季风',None)) as call:

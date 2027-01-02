@@ -2,6 +2,7 @@
 import {registerHooks} from 'node:module';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 
 const operations=[],out=[];
@@ -35,7 +36,9 @@ function answer(req) {
         return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,search:req.text.endsWith('混入')};
     case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
     case 'recall': return '回看回答';
-    case 'follow': return '续答';
+    case 'follow':
+        if (req.text.mode) return req.text.prompt==='要出门了'?{silent:true}:{reply:'天气变化'};
+        return '续答';
     case 'chat': return '回复';
     case 'round_ack':
     case 'art_receipt': return req.accepted;
@@ -288,6 +291,28 @@ test('仅已绑定主人在指定群续聊，引用索引须来自本人最近�
         assert.ok(operations.every(x=>x.session===operations[0].session && x.room===operations[0].room));
         assert.deepEqual(out,['回复','续答','续答','续答']);
     } finally {receipt=undefined;}
+});
+test('主人自然对话仅使用已受理的同一引用分支，静默后不再隐式请求',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    process.env.NORI_DIALOG_ROOM=createHash('sha256').update(JSON.stringify(['demo','dialog',''])).digest('hex');
+    receipt={id:'m1',ext_info:{ref_idx:'start'}};
+    try {
+        await groupEvent('聊聊秋天','author-a',true);
+        receipt={id:'m2',ext_info:{ref_idx:'next'}};
+        await groupEvent('换到南方呢');
+        await groupEvent('要出门了');
+        await groupEvent('再举例');
+        await groupEvent('旁人的话','visitor',false,{refMsgIdx:'start'});
+        await groupEvent('别的回复','author-a',true,{refMsgIdx:'other'});
+        await groupEvent('只谈北方','author-a',true,{refMsgIdx:'start'});
+        await groupEvent('我也觉得','visitor');
+        await groupEvent('再举例');
+        assert.deepEqual(operations.map(x=>x.text.mode),['direct','implicit','implicit','quote']);
+        assert.deepEqual(operations.at(-1).text.turns,[['聊聊秋天','天气变化']]);
+        assert.ok(operations.every(x=>x.op==='follow' && x.level===3));
+        assert.equal(out.length,3);
+    } finally { delete process.env.NORI_DIALOG_ROOM; receipt=undefined; }
 });
 test('短反问后暂停隐式接话，引用首答并提及机器人可恢复',async()=>{
     reset();
