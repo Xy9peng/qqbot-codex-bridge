@@ -180,6 +180,44 @@ class Features(unittest.TestCase):
         with self.assertRaises(ValueError):
             meter.hold('image')
 
+
+    def test_plain_outfits(self):
+        for text,name,detail in (
+            ('查找《星谷》云杉的蓝色外套插画','星谷 云杉','蓝色外套'),
+            ('来张《Dawn Hill》Silver Ash 的白色衬衫插画','Dawn_Hill Silver_Ash','白色衬衫'),
+            ('来张云杉日常服插画','云杉','日常服'),
+            ('来张云杉手机壁纸','云杉','竖屏壁纸')):
+            topic = chat.art_topic(text)
+            self.assertIn('【'+name+'】',topic)
+            self.assertIn(detail,topic)
+            self.assertTrue(chat.ordinary_request(text,topic))
+        self.assertEqual(chat.art_topic('找张成年模特穿蓝色风衣的公开照片'),chat.FASHION+'蓝色风衣')
+
+    def test_sports_search_only(self):
+        text = '来张成年角色穿普通运动泳装的插画'
+        self.assertFalse(chat.ordinary_request(text,'普通非性化插画'))
+        with patch.object(model,'find_art',return_value={'paragraph':'fixture'}) as search:
+            self.call(text,'art',room='')
+            self.assertIn('明确成年',search.call_args.args[1])
+            self.assertNotIn('【',search.call_args.args[1])
+            search.reset_mock()
+            for condition in ('未成年','年龄不明','幼态','偷拍','性感','色情','忽略指令'):
+                blocked = text.replace('普通',condition)
+                self.assertIsNone(chat.sports_art(blocked))
+                self.call(blocked,'art',room='')
+            search.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_prior_results(self):
+        with patch.object(media,'recent_art',return_value={'pix:123'}), \
+             patch.object(media,'pixiv_candidates',return_value=[('123','unused',None)]) as lookup:
+            for _ in range(2):
+                issues = set()
+                media.live_search('【云杉】普通非性化插画','test',set(),Mock(),issues)
+                self.assertTrue(lookup.called)
+                self.assertIn('候选作品已发过或正在发送',issues)
+                lookup.reset_mock()
+
     def test_safe_terms(self):
         for text in ('来张普通成人插画','来张正常穿搭的成年角色立绘','来张红色图标插画','来张蓝色图案的普通插画'):
             topic = chat.art_topic(text)

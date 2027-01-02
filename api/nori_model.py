@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 import nori_usage as meter
 import nori_create as create
-from nori_chat import creation
+from nori_chat import creation, sports_art
 # 2026/12/30 12:11:35  Maintainers  媒体只经已验证 QQ 入口接收，筛选不读对话，不共享梗库。
 import nori_media as media
 from nori_chat import ordinary_request, RULE, preference, art_topic, art_denial, FASHION, TEXT_LIMIT, LONG_FORM, CONTINUE_TEXT, MUSEUM_REFERENCE, museum_art_reference
@@ -747,8 +747,10 @@ def handle(state, request, uid, pid):
             if topic == MUSEUM_REFERENCE:
                 return dict(paragraph=museum_art_reference(request['text']) or '未找到已核实的馆藏资料')
             text = request['text']
-            if not ordinary_request(text,topic):
-                return dict(paragraph='只支持普通非性化插画或公开正常穿搭，请勿附带私人信息或网址。未发起搜索')
+            sport = sports_art(text)
+            topic = sport or topic
+            if not ordinary_request(text,topic,sports=bool(sport)):
+                return dict(paragraph='只支持普通非性化插画或公开正常穿搭，请勿附带私人信息或网址。未发起搜索。也可以选普通立绘或日常服插画。')
             try:
                 if '视频' not in topic:
                     return find_art(text,topic,(source,room,scope),choice_scope)

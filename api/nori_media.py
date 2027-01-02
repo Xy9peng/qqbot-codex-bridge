@@ -538,7 +538,8 @@ def live_search(topic,scope,seen,review,issues,alias=''):
         if word.startswith(game) and word!=game:
             word = game+' '+word[len(game):].strip()
             break
-    seen.update(recent_art(scope))
+    prior = recent_art(scope)
+    seen.update(prior)
     checked = fetched = 0
     deadline = time.monotonic()+36
     pages = [(word,n) for n in range(1,3 if alias else 4)]
@@ -569,6 +570,8 @@ def live_search(topic,scope,seen,review,issues,alias=''):
                 return
             key = 'pix:'+pid
             if key in seen:
+                if key in prior:
+                    issues.add('候选作品已发过或正在发送')
                 continue
             seen.add(key)
             fetched += 1
@@ -582,6 +585,8 @@ def live_search(topic,scope,seen,review,issues,alias=''):
                 marks = signatures(image)
                 if len(image)>290000:
                     issues.add('图片超过发送限制')
+                elif repeated(prior,marks):
+                    issues.add('候选作品已发过或正在发送')
                 elif not repeated(seen,marks):
                     seen.update(marks)
                     checked += 1
