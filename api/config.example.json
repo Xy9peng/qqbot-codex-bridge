@@ -1,5 +1,6 @@
 {
   "appId": "",
   "appSecret": "",
-  "ownerOpenId": ""
+  "ownerOpenId": "",
+  "ownerFollowRoom": ""
 }

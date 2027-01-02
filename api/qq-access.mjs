@@ -28,7 +28,7 @@ export function access(db,app,memberPage) {
   let proposal;
 
   /** 从 SDK 消息 msg 取身份，拒绝来源不符事件；返回场景、级别和申请记录，无写入。 */
-  function identify(msg,allowPassive=false) {
+  function identify(msg,allowPassive=false,allowQuoted=false) {
     let gameOnly=false;
     const target=msg.replyTarget, uid=msg.author?.id;
     if (!target?.msgId || !target.targetId || typeof uid!=='string' || !uid || msg.author.isBot) return;
@@ -46,7 +46,7 @@ export function access(db,app,memberPage) {
           !(msg.rawEventType==='GROUP_MESSAGE_CREATE' &&
             (wake.test((msg.content||'').trim()) || msg.mentions?.some(m=>m.is_you===true)))) {
         if (!allowPassive || msg.rawEventType!=='GROUP_MESSAGE_CREATE' ||
-            (msg.mentions??msg.raw?.mentions)?.length || msg.refMsgIdx || msg.attachments?.length) return;
+            (msg.mentions??msg.raw?.mentions)?.length || (msg.refMsgIdx && !allowQuoted) || msg.attachments?.length) return;
         gameOnly=true;
       }
     } else if (target.scope!=='c2c' || msg.rawEventType!=='C2C_MESSAGE_CREATE' || target.targetId!==uid) return;

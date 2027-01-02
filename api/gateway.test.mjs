@@ -35,6 +35,7 @@ function answer(req) {
         return {art:'/9j/'+'A'.repeat(28),art_ticket:ticket,generated:true,search:req.text.endsWith('混入')};
     case 'quota': return req.level>=2 && !req.room?'账本':'请私聊';
     case 'recall': return '回看回答';
+    case 'follow': return '续答';
     case 'chat': return '回复';
     case 'round_ack':
     case 'art_receipt': return req.accepted;
@@ -56,7 +57,8 @@ function connect() {
                 yield JSON.stringify(result);
             }};
 }
-globalThis.fixture={LocalBot,Store,connect,config:{appId:'demo',appSecret:'test',ownerOpenId:owner}};
+globalThis.fixture={LocalBot,Store,connect,config:{appId:'demo',appSecret:'test',ownerOpenId:owner,
+    ownerFollowRoom:'dialog'}};
 const mocks=new Map([
     ['node:fs','export function readFileSync(){return JSON.stringify(globalThis.fixture.config)}'],
     ['node:net','export const createConnection=globalThis.fixture.connect'],
@@ -248,4 +250,90 @@ test('授权非管理员仍走独立成员入口，拒绝错来源和处理途�
     await emit('生图 风景变更','changed','test-room');
     assert.ok(!out.includes('jpeg'));
     assert.equal(operations.at(-1).accepted,false);
+});
+
+function groupEvent(text,who='author-a',at=false,extra={},room='dialog') {
+    const messageId='dialog-'+(++sequence);
+    return emit(text,who,room,at,{messageId,timestamp:new Date().toISOString(),
+        replyTarget:{scope:'group',targetId:room,msgId:messageId},...extra});
+}
+test('仅已绑定主人在指定群续聊，引用索引须来自本人最近的成功回复',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    receipt={id:'answer',ext_info:{ref_idx:'idx-a'}};
+    try {
+        const task=groupEvent('为什么会有风','author-a',true);
+        await groupEvent('举个日常例子');
+        await task;
+        await groupEvent('我也是','visitor');
+        await groupEvent('为什么？');
+        await groupEvent('再讲一个例子','visitor',false,{refMsgIdx:'idx-a'});
+        await groupEvent('再讲一个例子','author-a',false,{refMsgIdx:'other'});
+        await groupEvent('再讲一个例子','author-a',false,{mentions:[{is_you:false}]});
+        await groupEvent('再讲一个例子','author-a',false,{timestamp:'invalid'});
+        await groupEvent('再讲一个例子','author-a',false,{senderId:'visitor'});
+        await groupEvent('再讲一个例子','author-a',false,{},'elsewhere');
+        await groupEvent('再讲一个例子','author-a',false,{refMsgIdx:'idx-a',msgType:103,msgElements:[{msg_idx:'other'}]});
+        assert.deepEqual(operations.map(x=>x.op),['chat']);
+        assert.equal(operations[0].text,'为什么会有风\n举个日常例子');
+        receipt={id:'answer2',ext_info:{ref_idx:'idx-b'}};
+        await groupEvent('换一种说法','author-a',false,{refMsgIdx:'idx-a'});
+        await groupEvent('再说一遍','author-a',false,{refMsgIdx:'idx-a'});
+        const follow=groupEvent('再举个例子');
+        await groupEvent('用简单的说法');
+        await follow;
+        await groupEvent('继续说');
+        assert.deepEqual(operations.map(x=>x.op),['chat','follow','follow','follow']);
+        assert.deepEqual(operations.at(-1).text,[operations[0].text,'再举个例子\n用简单的说法','续答','继续说']);
+        assert.ok(operations.every(x=>x.session===operations[0].session && x.room===operations[0].room));
+        assert.deepEqual(out,['回复','续答','续答','续答']);
+    } finally {receipt=undefined;}
+});
+test('文字回执降级不续接，图片回执失败不开放计分',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    receipt={id:'bad-result',degraded:true};
+    confirmed=false;
+    try {
+        await groupEvent('为什么下雨','author-a',true);
+        await groupEvent('再举个例子','author-a',false);
+        await groupEvent('你画我猜','author-a',true);
+        await groupEvent('圆盘','visitor',false);
+        assert.deepEqual(operations.map(x=>x.op),['chat','round','round_ack']);
+        assert.equal(operations.at(-1).accepted,false);
+    } finally {confirmed=true;receipt=undefined;}
+});
+test('未配置的群、群管理员和其他成员都不能续用主人会话',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    db.exec("INSERT INTO links VALUES('demo','unselected','author-a','sample-owner')");
+    db.exec("INSERT INTO grants(app,room,uid,level,pending) VALUES('demo','dialog','moderator',2,0)");
+    receipt={id:'accepted',ext_info:{ref_idx:'ref-a'}};
+    try {
+        await groupEvent('为什么有风','author-a',true,{},'unselected');
+        await groupEvent('再举一个例子','author-a',false,{},'unselected');
+        await groupEvent('为什么有风','author-a',true);
+        for (const uid of ['visitor','moderator']) {
+            await groupEvent('再详细一点',uid);
+            await groupEvent('再详细一点',uid,false,{refMsgIdx:'ref-a'});
+        }
+        db.exec("DELETE FROM links WHERE app='demo' AND room='dialog' AND member='author-a'");
+        await groupEvent('再详细一点');
+        assert.deepEqual(operations.map(x=>x.op),['chat','chat']);
+    } finally {
+        receipt=undefined;
+        db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    }
+});
+test('群员抢答与同群主人的对话分流，重放不进聊天',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    const chat=groupEvent('为什么有海风','author-a',true);
+    await groupEvent('你画我猜','visitor',true);
+    const replyTarget={scope:'group',targetId:'dialog',msgId:'single-guess'};
+    for (let i=0;i<2;i++) await groupEvent('圆盘','visitor',false,{replyTarget,messageId:'single-guess'});
+    await chat;
+    assert.equal(operations.filter(x=>x.text==='圆盘').length,1);
+    assert.deepEqual(operations.filter(x=>x.op==='chat').map(x=>x.text),['为什么有海风']);
+    assert.equal(out.filter(x=>x==='命中').length,1);
 });

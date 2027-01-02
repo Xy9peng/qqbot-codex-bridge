@@ -245,7 +245,9 @@ async function route(actor, msg) {
         const failed = await sendDocument(target,'Nori.txt',result);
         return failed?failed+'\n'+result.slice(0,850):'';
     }
-    return result.slice(0,1200).split('\n').filter(Boolean).slice(0,3);
+    const lines=result.slice(0,1200).split('\n').filter(Boolean).slice(0,3);
+    if (room && !report && plain(msg) && ordinary(prompt) && eligible(actor,msg,80000)) actor.chatPrompt=prompt;
+    return lines;
 }
 
 /** 仅处理腾讯真实投递的 msg，严格绑定目标、去重和限流，不记录正文或标识。 */
@@ -342,8 +344,8 @@ async function play(actor,msg,key,live) {
     try {
         if (/^iVBORw0KGgo[\w+/=]{20,230000}$/.test(result.sketch)) {
             const reply=await bot.sendImage(target,{buffer:Buffer.from(result.sketch,'base64')});
-            const id=reply?.message?.id;
-            accepted=typeof id==='string' && !!id.trim() && id.trim()!=='0';
+            const image=reply?.message;
+            accepted=!reply?.degraded && validReceipt(image);
         }
     } catch { /* 没有成功回执时不重发。 */ }
     const ready=await request(actor,'round_ack','',false,false,'',{ticket:result.ticket,accepted}).catch(()=>false);
@@ -355,10 +357,56 @@ async function play(actor,msg,key,live) {
     return true;
 }
 
+// 开关只能选择一个群，不能指定替代主人。身份仅来自原有唯一绑定。
+let ownerTurn;
+const topicChange=/^(?:群主|大家|各位|老师|楼上|兄弟|谢谢|好吧|赞同|我也|你说得对|行吧|对的)|[@＠/]|[他她]|[0-9]{5,}|[a-z]+:|机器人|验证码|密钥|密码|帐号|账号|余额|账单|费用|管理|清空|撤销|联网|视频|照片|设置|指令|命令/i;
+function eligible(actor,msg,maxAge=15000) {
+    if (typeof config.ownerFollowRoom!=='string' || !config.ownerFollowRoom.trim() ||
+        actor?.room!==config.ownerFollowRoom || actor.level!==3 || !ownerOpenId.trim() ||
+        actor.master!==ownerOpenId || actor.peer!==ownerOpenId) return false;
+    const age=Date.now()-Date.parse(msg.timestamp);
+    return typeof msg.timestamp==='string' && age>=-1000 && age<=maxAge && typeof msg.messageId==='string' &&
+        msg.messageId===msg.replyTarget.msgId && !msg.senderIsBot &&
+        (!msg.raw?.author?.member_openid || msg.raw.author.member_openid===actor.uid) &&
+        (!msg.raw?.group_openid || msg.raw.group_openid===actor.room) &&
+        !msg.attachments?.length && !msg.raw?.message_reference &&
+        !actor.mentions.some(m=>m.is_you!==true) && !msg.raw?.mentions?.some(m=>m.is_you!==true);
+}
+function ordinary(s) {
+    return s.length>0 && s.length<=600 && !command.test(s) && !aside.test(s) &&
+        !gameCmd.test(s) && !title.test(s) && !topicChange.test(s);
+}
+function validReceipt(reply) {
+    return !reply?.degraded && typeof reply?.id==='string' && !!reply.id.trim() && reply.id.trim()!=='0';
+}
+function saveTurn(key,room,origin,q,body,receipts) {
+    if (!receipts.length || !receipts.every(validReceipt) || !body.trim() || body.length>1200 ||
+        /暂时不可用|服务未完成|正在处理中|验证码|密钥|密码|[0-9]{5,}/.test(body)) return;
+    const refs=receipts.map(x=>x.ext_info?.ref_idx).filter(x=>typeof x==='string' && x.trim() && x!=='0');
+    ownerTurn={key,room,lines:[origin,q,body],refs,stamp:Date.now(),interrupted:false};
+}
+function matches(row,q,msg) {
+    if (!row || Date.now()-row.stamp>=75000 || Date.parse(msg.timestamp)<row.stamp-999 ||
+        !ordinary(q) || msg.mentions?.length) return false;
+    if (msg.refMsgIdx) {
+        const elements=msg.msgElements??[];
+        return row.refs.includes(msg.refMsgIdx) && Array.isArray(elements) &&
+            (!elements.length || (msg.msgType===103 && elements.length===1 &&
+             elements[0]?.msg_idx===msg.refMsgIdx));
+    }
+    if (!plain(msg)) return false;
+    if (/^(?:你刚才说|接着讲|继续说|换个例子|(?:请|能不能|可以)?再(?:举|展开|详细|具体|讲|说|解释))/.test(q)) return true;
+    if (!/[?？吗呢]|为什么|怎么|如何|多少|哪里|什么/.test(q)) return false;
+    if (/^(?:那|然后)?(?:为什么|怎么回事|具体呢|然后呢|还有呢)[?？。]?$/.test(q)) return !row.interrupted;
+    return [...q.matchAll(/(?=([\u4e00-\u9fff]{2}))/g)].some(([,pair])=>
+        !/^(怎么|什么|为什|如何|么呢|这个|那个|可以|一个|觉得)$/.test(pair) &&
+        row.lines.some(line=>line.includes(pair)));
+}
+
 async function receive(msg) {
     const start = Date.now();
     const live=(games.get(msg.groupOpenid)||0)>start;
-    const actor=acl.identify(msg,true);
+    const actor=acl.identify(msg,true,Boolean(msg.refMsgIdx));
     if (!actor) return;
     const target = msg.replyTarget;
     if ((!actor.room && target.targetId!==actor.uid) || msg.senderId!==actor.uid) return;
@@ -367,12 +415,19 @@ async function receive(msg) {
     db.prepare('DELETE FROM seen WHERE stamp<?').run(start-86400000);
     if (!dedupe.run(eventKey,start).changes) return;
     if (!ownerOpenId && actor.gameOnly) return;
+    const allowed=eligible(actor,msg);
+    if (ownerTurn && start-ownerTurn.stamp>=75000) ownerTurn=undefined;
+    if (ownerTurn?.key===key && actor.peer!==ownerOpenId) ownerTurn=undefined;
+    if (actor.gameOnly && /^(?:抢答|我猜|答案是)/.test(actor.text) && !live) return;
+    const previous=ownerTurn?.key===key ? ownerTurn : undefined;
+    const follow=allowed && (actor.gameOnly || msg.refMsgIdx) && matches(previous,actor.text,msg);
+    if (actor.room && msg.refMsgIdx && !allowed) return;
     const solo=plain(msg) && !actor.mentions.some(m=>!m.is_you);
     if (actor.room && !solo) {
         remember(actor,key,start,false);
         for (const window of windows.values()) if (window.room===actor.room) window.until=0;
     }
-    if (actor.room && msg.refMsgIdx) return;
+    if (actor.room && msg.refMsgIdx && !follow) return;
     if (actor.room && msg.rawEventType==='GROUP_MESSAGE_CREATE' && !actor.gameOnly &&
         !actor.mentions.some(m=>m.is_you===true) && /^(?:说的|说得|刚才说|好像在|又在|是个|的|(?:刚刚|最近|已经)?(?:更新了|升级了|被人|在群里))/.test(actor.text)) return;
     if (actor.room && actor.mentions.some(m=>!m.is_you) &&
@@ -381,9 +436,21 @@ async function receive(msg) {
         for (const [session,other] of windows)
             if (other.room===actor.room && session!==key) other.until=0;
     }
+    if (ownerOpenId && actor.room && (live || drawing.has(actor.room) || hosts.get(actor.room)?.until>start || title.test(actor.text) || gameCmd.test(actor.text) || /动物|植物|水果|美食|日用品|交通|自然|建筑|乐器|运动/.test(actor.text))) {
+        try {
+            if (await play(actor,msg,key,live)) {
+                if (!actor.gameOnly && solo && (title.test(actor.text) || gameCmd.test(actor.text)))
+                    remember(actor,key,start,true);
+                return;
+            }
+        }
+        catch { if (!actor.gameOnly) await bot.sendText(target,'猜图服务未确认，未重试。'); return; }
+    }
+    if (ownerTurn && ownerTurn.room===actor.room && ownerTurn.key!==key) ownerTurn.interrupted=true;
+    if (previous && !actor.gameOnly && !msg.refMsgIdx) ownerTurn=undefined;
     const batch=windows.get(key);
     const addressed=!actor.gameOnly || (batch && batch.until>start && !aside.test(actor.text) && !command.test(actor.text));
-    const rows=ownerOpenId && actor.room && solo && remember(actor,key,start,Boolean(addressed));
+    const rows=ownerOpenId && actor.room && solo && !follow && remember(actor,key,start,Boolean(addressed));
     if (rows) {
         let answer='没有找到你在本群直接问我的问题，请重发。';
         if (rows.at(-1)==='猜图') {
@@ -403,13 +470,33 @@ async function receive(msg) {
     const merge=actor.room && actor.level===3 && plain(msg) && !actor.mentions.some(m=>!m.is_you) &&
         !command.test(actor.text) && !gameCmd.test(actor.text) && !title.test(actor.text) && !aside.test(actor.text) &&
         !live && actor.text.length>0 && actor.text.length<=600;
+    if (batch && batch.strict && (!allowed || !ordinary(actor.text) || !actor.gameOnly ||
+        batch.lines.join('\n').length+1+actor.text.length>600)) batch.until=0;
     if (batch && merge && batch.lines.length<6 && batch.until>start) {
         batch.lines.push(actor.text);
         return;
     }
-    if (ownerOpenId && actor.room && (live || drawing.has(actor.room) || hosts.get(actor.room)?.until>start || title.test(actor.text) || gameCmd.test(actor.text) || /动物|植物|水果|美食|日用品|交通|自然|建筑|乐器|运动/.test(actor.text))) {
-        try { if (await play(actor,msg,key,live)) return; }
-        catch { if (!actor.gameOnly) await bot.sendText(target,'猜图服务未确认，未重试。'); return; }
+    if (follow) {
+        if (active.has(key) || active.size>=4) return;
+        ownerTurn=undefined;
+        active.add(key);
+        try {
+            let q=actor.text;
+            if (!msg.refMsgIdx && merge) {
+                const group={room:actor.room,strict:true,lines:[q],until:start+600};
+                windows.set(key,group);
+                try { await new Promise(done=>setTimeout(done,600)); }
+                finally { windows.delete(key); }
+                q=group.lines.join('\n');
+            }
+            if (!eligible(acl.identify(msg,true,true),msg)) return;
+            const answer=await request(actor,'follow',[...previous.lines,q]);
+            if (typeof answer!=='string' || !answer.trim() || answer.length>1100 ||
+                !eligible(acl.identify(msg,true,true),msg,80000)) return;
+            const receipt=await bot.sendText(target,answer);
+            saveTurn(key,actor.room,previous.lines[0],q,answer,[receipt]);
+        } finally { active.delete(key); }
+        return;
     }
     if (actor.gameOnly) return;
     console.log('qq: received',msg.rawEventType,'owner',actor.level===3,'attachments',msg.attachments?.length||0);
@@ -420,7 +507,7 @@ async function receive(msg) {
     active.add(key);
     try {
         if (merge) {
-            const group={room:actor.room,lines:[actor.text],until:start+600};
+            const group={room:actor.room,strict:allowed,lines:[actor.text],until:start+600};
             windows.set(key,group);
             try { await new Promise(done=>setTimeout(done,600)); }
             finally { windows.delete(key); }
@@ -459,10 +546,13 @@ async function receive(msg) {
             }
             await bot.sendImage(target,{buffer:Buffer.from(answer.sticker,'base64')});
         } else if (Array.isArray(answer)) {
+            if (actor.chatPrompt && !eligible(acl.identify(msg),msg,80000)) return;
+            const receipts=[];
             for (const [i,line] of answer.entries()) {
                 if (i) await new Promise(resolve=>setTimeout(resolve,450));
-                await bot.sendText(target,line);
+                receipts.push(await bot.sendText(target,line));
             }
+            if (actor.chatPrompt) saveTurn(key,actor.room,actor.chatPrompt,actor.chatPrompt,answer.join(' '),receipts);
         } else if (answer) await bot.sendText(target,answer);
         console.log('qq: submitted',target.scope,'processing_ms',processed-start,'delivery_ms',Date.now()-processed);
     } finally {

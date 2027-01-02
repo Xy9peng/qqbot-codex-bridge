@@ -65,6 +65,17 @@ class Features(unittest.TestCase):
                           NORI_IMAGE_DAILY_LIMIT='2',NORI_IMAGE_RESERVE_USD='0.1',NORI_IMAGE_DAILY_USD='1')
         meter.reply(dict(text='校准额度 2 2099-01-01',level=3),True,calibrate=True)
 
+    def test_follow_authenticated_service(self):
+        rows = ['季风','什么是季风','风向随季节改变','再举个例子']
+        with patch.object(model,'openai_reply',return_value=('夏季风',None)) as call:
+            self.assertIsNone(self.call(rows,op='follow',direct=False,room='',level=3))
+            self.assertIsNone(self.call(rows,op='follow',direct=True,level=3))
+            for role in (0,1,2,'3',3.0,None):
+                self.assertIsNone(self.call(rows,op='follow',direct=False,level=role))
+            call.assert_not_called()
+            self.assertEqual(self.call(rows,op='follow',direct=False,level=3),'夏季风')
+            self.assertEqual(call.call_args.kwargs,dict(follow=True))
+
     def test_game_model_then_first_correct(self):
         self.api.side_effect = [dict(status='completed',usage=self.usage,output=[
             dict(type='message',content=[dict(type='output_text',text=specimen())])])]
@@ -549,3 +560,17 @@ os._exit(0)
         self.assertIn('稍后',self.order()['paragraph'])
         self.assertEqual(self.api.call_count,2)
         self.assertEqual(meter.load(self.day)[1]['image_unknown'],1)
+
+
+class FollowContextTests(unittest.TestCase):
+    def test_isolated_prompt(self):
+        with patch.dict('os.environ',NORI_BACKEND='openai'), patch.object(model,'read_choice',return_value=model.DEFAULT), \
+                patch.object(model,'openai_reply',return_value=('空气流动',None)) as call:
+            rows = ['谈风','为什么有风','气压差','再详细一点']
+            for bad in [rows[:3],rows+[1],rows[:3]+[' '],rows[:3]+['a'*601]]:
+                self.assertIsNone(model.continue_text(dict(text=bad),'room'))
+            self.assertIsNone(model.continue_text(dict(text=rows,direct=True),'room'))
+            call.assert_not_called()
+            self.assertEqual(model.continue_text(dict(text=rows),'room'),'空气流动')
+            call.assert_called_once_with(rows[3],[('问',rows[0]),('问',rows[1]),('答',rows[2])],
+                                         None,False,model.DEFAULT,follow=True)
