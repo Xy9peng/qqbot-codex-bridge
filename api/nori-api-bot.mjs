@@ -383,18 +383,23 @@ function saveTurn(key,room,origin,q,body,receipts) {
     if (!receipts.length || !receipts.every(validReceipt) || !body.trim() || body.length>1200 ||
         /暂时不可用|服务未完成|正在处理中|验证码|密钥|密码|[0-9]{5,}/.test(body)) return;
     const refs=receipts.map(x=>x.ext_info?.ref_idx).filter(x=>typeof x==='string' && x.trim() && x!=='0');
-    ownerTurn={key,room,lines:[origin,q,body],refs,stamp:Date.now(),interrupted:false};
+    const stamp=Date.now();
+    const {older=[],...last}=ownerTurn??{};
+    const history=last.key===key ? [last,...older].filter(row=>stamp-row.stamp<75000).slice(0,3) : [];
+    ownerTurn={key,room,lines:[origin,q,body],refs,stamp,interrupted:false,older:history};
 }
 function matches(row,q,msg) {
     if (!row || Date.now()-row.stamp>=75000 || Date.parse(msg.timestamp)<row.stamp-999 ||
-        !ordinary(q) || msg.mentions?.length) return false;
+        !ordinary(q) || /^(?:我猜|答案是)/.test(q) || msg.mentions?.length>1 || msg.raw?.mentions?.length>1) return false;
     if (msg.refMsgIdx) {
         const elements=msg.msgElements??[];
         return row.refs.includes(msg.refMsgIdx) && Array.isArray(elements) &&
             (!elements.length || (msg.msgType===103 && elements.length===1 &&
              elements[0]?.msg_idx===msg.refMsgIdx));
     }
-    if (!plain(msg)) return false;
+    if (!plain(msg) || msg.mentions?.length || msg.raw?.mentions?.length || row.paused) return false;
+    if (/^(?:不至于|不可能|开玩笑|当真|真的|真的假的|怎么会|[骗逗唬哄蒙][我人])(?:的|了)?(?:[吗吧嘛啊呀][?？!！。]?|[?？])$/.test(q))
+        return !row.interrupted && Date.now()-row.stamp<=15000;
     if (/^(?:你刚才说|接着讲|继续说|换个例子|(?:请|能不能|可以)?再(?:举|展开|详细|具体|讲|说|解释))/.test(q)) return true;
     if (!/[?？吗呢]|为什么|怎么|如何|多少|哪里|什么/.test(q)) return false;
     if (/^(?:那|然后)?(?:为什么|怎么回事|具体呢|然后呢|还有呢)[?？。]?$/.test(q)) return !row.interrupted;
@@ -420,14 +425,19 @@ async function receive(msg) {
     if (ownerTurn?.key===key && actor.peer!==ownerOpenId) ownerTurn=undefined;
     if (actor.gameOnly && /^(?:抢答|我猜|答案是)/.test(actor.text) && !live) return;
     const previous=ownerTurn?.key===key ? ownerTurn : undefined;
-    const follow=allowed && (actor.gameOnly || msg.refMsgIdx) && matches(previous,actor.text,msg);
+    const linked=previous && msg.refMsgIdx ?
+        [previous,...previous.older].find(row=>row.refs.includes(msg.refMsgIdx)) : previous;
+    const follow=allowed && (actor.gameOnly || msg.refMsgIdx) && matches(linked,actor.text,msg);
     if (actor.room && msg.refMsgIdx && !allowed) return;
     const solo=plain(msg) && !actor.mentions.some(m=>!m.is_you);
     if (actor.room && !solo) {
         remember(actor,key,start,false);
         for (const window of windows.values()) if (window.room===actor.room) window.until=0;
     }
-    if (actor.room && msg.refMsgIdx && !follow) return;
+    if (actor.room && msg.refMsgIdx && !follow) {
+        if (previous && allowed) console.log('qq: follow ref_miss');
+        return;
+    }
     if (actor.room && msg.rawEventType==='GROUP_MESSAGE_CREATE' && !actor.gameOnly &&
         !actor.mentions.some(m=>m.is_you===true) && /^(?:说的|说得|刚才说|好像在|又在|是个|的|(?:刚刚|最近|已经)?(?:更新了|升级了|被人|在群里))/.test(actor.text)) return;
     if (actor.room && actor.mentions.some(m=>!m.is_you) &&
@@ -478,7 +488,8 @@ async function receive(msg) {
     }
     if (follow) {
         if (active.has(key) || active.size>=4) return;
-        ownerTurn=undefined;
+        previous.paused=true;
+        console.log(msg.refMsgIdx?'qq: follow quoted':'qq: follow implicit');
         active.add(key);
         try {
             let q=actor.text;
@@ -490,15 +501,21 @@ async function receive(msg) {
                 q=group.lines.join('\n');
             }
             if (!eligible(acl.identify(msg,true,true),msg)) return;
-            const answer=await request(actor,'follow',[...previous.lines,q]);
+            const answer=await request(actor,'follow',[...linked.lines,q]);
             if (typeof answer!=='string' || !answer.trim() || answer.length>1100 ||
                 !eligible(acl.identify(msg,true,true),msg,80000)) return;
             const receipt=await bot.sendText(target,answer);
-            saveTurn(key,actor.room,previous.lines[0],q,answer,[receipt]);
+            saveTurn(key,actor.room,linked.lines[0],q,answer,[receipt]);
         } finally { active.delete(key); }
         return;
     }
-    if (actor.gameOnly) return;
+    if (actor.gameOnly) {
+        if (allowed && previous) {
+            previous.paused=true;
+            console.log('qq: follow paused');
+        }
+        return;
+    }
     console.log('qq: received',msg.rawEventType,'owner',actor.level===3,'attachments',msg.attachments?.length||0);
     if (active.has(key) || active.size>=4) {
         await bot.sendText(target,'上一条还在处理，请稍后再试。');

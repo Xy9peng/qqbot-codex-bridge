@@ -278,7 +278,7 @@ test('仅已绑定主人在指定群续聊，引用索引须来自本人最近�
         assert.equal(operations[0].text,'为什么会有风\n举个日常例子');
         receipt={id:'answer2',ext_info:{ref_idx:'idx-b'}};
         await groupEvent('换一种说法','author-a',false,{refMsgIdx:'idx-a'});
-        await groupEvent('再说一遍','author-a',false,{refMsgIdx:'idx-a'});
+        await groupEvent('再说一遍','author-a',false,{refMsgIdx:'missing'});
         const follow=groupEvent('再举个例子');
         await groupEvent('用简单的说法');
         await follow;
@@ -287,6 +287,27 @@ test('仅已绑定主人在指定群续聊，引用索引须来自本人最近�
         assert.deepEqual(operations.at(-1).text,[operations[0].text,'再举个例子\n用简单的说法','续答','继续说']);
         assert.ok(operations.every(x=>x.session===operations[0].session && x.room===operations[0].room));
         assert.deepEqual(out,['回复','续答','续答','续答']);
+    } finally {receipt=undefined;}
+});
+test('短反问后暂停隐式接话，引用首答并提及机器人可恢复',async()=>{
+    reset();
+    db.exec("INSERT OR IGNORE INTO links VALUES('demo','dialog','author-a','sample-owner')");
+    receipt={id:'first',ext_info:{ref_idx:'first-ref'}};
+    try {
+        await groupEvent('为什么有雾','author-a',true);
+        receipt={id:'next',ext_info:{ref_idx:'next-ref'}};
+        await groupEvent('逗我吧？');
+        await groupEvent('路过');
+        await groupEvent('再举例');
+        const ref={refMsgIdx:'first-ref',mentions:[{is_you:true}]};
+        await groupEvent('换个说法','author-a',true,{...ref,refMsgIdx:'unknown'});
+        await groupEvent('换个说法','author-a',true,{...ref,mentions:[{is_you:false}]});
+        await groupEvent('授权管理','author-a',true,ref);
+        await groupEvent('我猜是圆盘','author-a',true,ref);
+        await groupEvent('我有疑问','author-a',true,ref);
+        assert.deepEqual(operations.map(x=>x.text),['为什么有雾',
+            ['为什么有雾','为什么有雾','回复','逗我吧？'],
+            ['为什么有雾','为什么有雾','回复','我有疑问']]);
     } finally {receipt=undefined;}
 });
 test('文字回执降级不续接，图片回执失败不开放计分',async()=>{
